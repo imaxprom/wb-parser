@@ -96,8 +96,11 @@ def select(configured, index, excluded=()):
             candidates.extend(configured["reserve"])
         occupied = {sid for n, sid in enumerate(slots) if n != index}
         chosen = next((sid for sid in candidates if sid not in occupied and healthy(sid)), None)
-        slots[index] = chosen
-        wb_sessions.atomic_json(path, {"config": fingerprint, "slots": slots})
+        next_slots = slots.copy()
+        next_slots[index] = chosen
+        assignment = {"config": fingerprint, "slots": next_slots}
+        if assignment != state:
+            wb_sessions.atomic_json(path, assignment)
         return wb_sessions.snapshot(chosen) if chosen else None
 
 

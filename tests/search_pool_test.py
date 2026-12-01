@@ -100,6 +100,20 @@ class ParallelTest(unittest.TestCase):
         selected=pool.select(self.config,0)
         self.assertNotEqual(selected and selected['id'],self.ids[3])
 
+    def test_waiting_lanes_only_write_changed_assignments(self):
+        for sid in self.ids:
+            sessions.record_health(sessions.snapshot(sid), {"state": "network_error"})
+        with patch.object(sessions, "atomic_json", wraps=sessions.atomic_json) as write:
+            for _ in range(40):
+                for index in range(3):
+                    self.assertIsNone(pool.select(self.config, index))
+            self.assertEqual(write.call_count, 3)
+            sid = self.ids[0]
+            sessions.record_health(sessions.snapshot(sid), {"state": "healthy", "status": 200})
+            self.assertEqual(pool.select(self.config, 0)["id"], sid)
+            self.assertEqual(pool.select(self.config, 0)["id"], sid)
+            self.assertEqual(write.call_count, 4)
+
     def test_actual_account_failure_retries_once_on_reserve(self):
         calls=[]
         def fetch(selected):
