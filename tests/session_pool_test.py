@@ -306,6 +306,54 @@ class SessionPoolTest(unittest.TestCase):
                 self.assertEqual(pool.failover(AUTH, pool.generation())["state"], "switched")
         self.assertEqual(pool.snapshot()["id"], self.b)
 
+    def configure_blocked_search_pool(self):
+        c = pool.create()
+        d = pool.create()
+        pool.publish(c, bundle("c"))
+        pool.publish(d, bundle("d"))
+        config = {"enabled": True, "working": [self.a, self.b, c], "reserve": [d]}
+        (self.directory / "wb_search_pool.json").write_text(json.dumps(config))
+        with pool.connection() as db:
+            db.execute("UPDATE sessions SET state='network_error',checked_at=100000,retry_at=101200")
+            db.execute("UPDATE sessions SET state='antibot',status_code=498,retry_at=100060 WHERE id=?", (self.a,))
+
+    def test_blocked_search_pool_rechecks_due_active_session_with_rpc_waiting(self):
+        self.configure_blocked_search_pool()
+        before = pool.snapshot()
+        response = SimpleNamespace(status_code=200, headers={}, json=lambda: {"products": [{"id": 123}]})
+        with pacing.client_scope("rpc"), pacing.bot_priority(), patch.object(positions.curl_requests, "get", return_value=response) as request:
+            with patch.object(pool.time, "time", return_value=100059):
+                pool.maintain()
+                request.assert_not_called()
+            with patch.object(pool.time, "time", return_value=100060):
+                pool.maintain()
+                request.assert_called_once()
+                self.assertEqual(request.call_args.kwargs["headers"]["deviceid"], "a")
+        self.assertEqual(pool.snapshot(), before)
+        row = next(row for row in pool.list_sessions() if row["id"] == self.a)
+        self.assertEqual((row["state"], row["retry_at"]), ("healthy", 0))
+
+    def test_waiting_rpc_keeps_priority_while_a_pool_session_is_healthy(self):
+        self.configure_blocked_search_pool()
+        with pool.connection() as db:
+            db.execute("UPDATE sessions SET state='healthy',retry_at=0 WHERE id=?", (self.b,))
+        with patch.object(pool.time, "time", return_value=100060), pacing.client_scope("rpc"), pacing.bot_priority(), patch.object(positions.curl_requests, "get") as request:
+            pool.maintain()
+            request.assert_not_called()
+
+    def test_blocked_pool_does_not_probe_during_server_pause(self):
+        self.configure_blocked_search_pool()
+        recovery._save({"session_saved_at": pool.generation(), "server_delay": True, "error_state": "rate_limited", "status_code": 429, "retry_at": 100600})
+        with patch.object(pool.time, "time", return_value=100060), pacing.client_scope("rpc"), pacing.bot_priority(), patch.object(positions.curl_requests, "get") as request:
+            pool.maintain()
+            request.assert_not_called()
+
+    def test_priority_probe_uses_normal_cooldown(self):
+        recovery._save({"session_saved_at": pool.generation(), "error_state": "antibot", "status_code": 498, "retry_at": time.time() + 100})
+        with patch.object(positions.curl_requests, "get") as request:
+            self.assertEqual(pool.probe(pool.snapshot(self.a), priority=True)["state"], "paused")
+            request.assert_not_called()
+
     def test_due_498_reserve_still_yields_to_bot_and_server_pause(self):
         with patch.object(pool.time, "time", return_value=100000):
             pool.record_health(pool.snapshot(self.b), {"state": "antibot", "status": 498})

@@ -382,8 +382,8 @@ def acknowledge_events(ids):
         db.executemany("UPDATE events SET notified=1 WHERE id=?", [(i,) for i in ids])
 
 
-def probe(value, *, emergency=False):
-    """One real search, using only this snapshot. Never mutate global auth."""
+def probe(value, *, emergency=False, priority=False):
+    """Probe one snapshot. Priority only affects admission order, not cooldowns."""
     import proxy_positions as positions
     import wb_search_pacing as pacing
     import wb_search_recovery as recovery
@@ -398,7 +398,7 @@ def probe(value, *, emergency=False):
               "spp": "31", "suppressSpellcheck": "false", "limit": "100", "page": "1", "lang": "ru"}
     started_at = time.time()
     try:
-        with pacing.client_scope("recovery" if emergency else "maintenance"):
+        with pacing.client_scope("recovery" if emergency or priority else "maintenance"):
             with pacing.request_slot(recovery=emergency, session_id=value.get("id")) as policy:
                 started_at = time.time()
                 headers = positions._build_headers("__direct__", session_data=session)
@@ -479,6 +479,44 @@ def check_and_activate(sid):
         return {"state": "switched"}
 
 
+def _recover_blocked_search_pool(rows):
+    from wb_search_pool import settings
+
+    pool = settings()
+    if not pool:
+        return False
+    members = set(pool["working"] + pool["reserve"])
+    now = time.time()
+    configured = [row for row in rows if row["id"] in members and row["revision"]]
+    if any(row["state"] == "healthy" and row["retry_at"] <= now for row in configured):
+        return False
+
+    due = [
+        row for row in configured
+        if row["state"] in ("network_error", "antibot") and 0 < row["retry_at"] <= now
+    ]
+    if not due:
+        return False
+
+    row = min(due, key=lambda row: row["retry_at"])
+    try:
+        with lock("slot_" + row["id"], blocking=False):
+            with connection() as db:
+                current = db.execute("SELECT state,retry_at FROM sessions WHERE id=? AND revision=?",
+                                     (row["id"], row["revision"])).fetchone()
+            if (not current or current["state"] not in ("network_error", "antibot")
+                    or not 0 < current["retry_at"] <= time.time()):
+                return True
+            value = snapshot(row["id"])
+            if value.get("revision") == row["revision"]:
+                # Waiting RPC cannot use the pool. Recheck one due credential
+                # through the ordinary cooldown and HTTP admission checks.
+                probe(value, priority=True)
+    except BlockingIOError:
+        pass
+    return True
+
+
 def maintain():
     """One low-priority pass; auth-paused jobs may use recovery priority."""
     import wb_search_pacing as pacing
@@ -492,11 +530,14 @@ def maintain():
             return False, False
         urgent = bool(pause)
         return not pacing.bot_priority_active() or urgent, urgent
-    if not allowed()[0]:
-        return
     try:
         with lock("maintenance", blocking=False):
-            for row in list_sessions():
+            rows = list_sessions()
+            if not recovery.cooldown_error(generation()) and _recover_blocked_search_pool(rows):
+                return
+            if not allowed()[0]:
+                return
+            for row in rows:
                 if row["active"] or not row["revision"] or row["state"] == "login_required":
                     continue
                 due = (row["retry_at"] if row["state"] != "healthy" and row["retry_at"]
