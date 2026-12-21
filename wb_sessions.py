@@ -332,6 +332,7 @@ def remove(sid):
         if active and active[0] == sid:
             raise ValueError("Сначала сделайте рабочей другую проверенную сессию.")
         db.execute("DELETE FROM sessions WHERE id=?", (sid,))
+        db.execute("DELETE FROM settings WHERE key=?", ("pool_resume:" + sid,))
     # No request uses a reserve's files without its snapshot/slot lock.
     import shutil
     shutil.rmtree(root() / sid, ignore_errors=True)
@@ -494,8 +495,12 @@ def blocked_search_check(rows, pool):
         rejected.append(row)
     if not rejected:
         return None
-    due_at = max(max(row["checked_at"] + CHECK_INTERVAL, row["retry_at"]) for row in rejected)
-    return rejected[0], due_at
+
+    def next_check(row):
+        return max(row["checked_at"] + CHECK_INTERVAL, row["retry_at"])
+
+    # Serve the oldest pending check, but keep the longest pause for the pool.
+    return min(rejected, key=next_check), max(map(next_check, rejected))
 
 
 def _resume_blocked_login(row):
@@ -503,11 +508,12 @@ def _resume_blocked_login(row):
     from scripts.wb_session_monitor import refresh_subprocess
 
     # A verified login changes revision, a successful search changes success_at.
-    # Keep the attempt across scheduler ticks and bot restarts.
+    # Track each session separately. Older releases stored only the last attempt.
+    key = "pool_resume:" + row["id"]
     attempt = json.dumps([row["id"], row["revision"], row["success_at"]])
     with connection() as db:
-        previous = db.execute("SELECT value FROM settings WHERE key='pool_resume'").fetchone()
-        if previous and previous["value"] == attempt:
+        if db.execute("SELECT 1 FROM settings WHERE key IN (?, 'pool_resume') AND value=?",
+                      (key, attempt)).fetchone():
             return False
 
     # The browser worker acquires the session lock and verifies the revision.
@@ -515,11 +521,17 @@ def _resume_blocked_login(row):
     state = outcome["state"]
     if state in ("refreshed", "busy", "paused", "stale"):
         return True
+    verification = outcome.get("verification", {})
+    if verification.get("state") in ("paused", "rate_limited") or verification.get("retry_after"):
+        return True
     if state == "login_required":
-        record_health(row, {"state": "login_required", "started_at": row["checked_at"]})
+        # A phone prompt has no search response. Keep the last HTTP status
+        # so the search lane can still use a verified reserve.
+        record_health(row, {"state": "login_required", "status": row["status_code"],
+                            "started_at": row["checked_at"]})
         return True
     with connection() as db:
-        db.execute("INSERT OR REPLACE INTO settings VALUES('pool_resume', ?)", (attempt,))
+        db.execute("INSERT OR REPLACE INTO settings VALUES(?, ?)", (key, attempt))
         db.execute("""UPDATE sessions SET retry_at=MAX(retry_at, ?)
                       WHERE id=? AND revision=? AND checked_at=?""",
                    (time.time() + CHECK_INTERVAL, row["id"], row["revision"], row["checked_at"]))

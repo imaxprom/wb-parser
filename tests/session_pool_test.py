@@ -368,31 +368,91 @@ class SessionPoolTest(unittest.TestCase):
         self.assertEqual(search_pool.execute(fetch), {"position": 3})
         self.assertEqual(fetch.call_args.args[0]["revision"], pool.snapshot(self.b)["revision"])
 
-    def test_mass_498_waits_then_checks_same_login_until_search_returns(self):
+    def test_mass_outage_serves_search_after_first_browser_times_out(self):
         import wb_search_pool as search_pool
         self.configure_mass_outage()
+        second = search_pool.settings()["working"][2]
+
+        def resume(session_id, *, pool_revision):
+            if session_id == self.b:
+                return {"state": "refresh_timeout"}
+            self.assertEqual(session_id, second)
+            pool.publish(session_id, bundle("renewed"), expected_revision=pool_revision)
+            return {"state": "refreshed"}
+
+        with patch("scripts.wb_session_monitor.refresh_subprocess", side_effect=resume) as refresh, \
+                patch.object(pool, "probe") as probe:
+            for stamp, calls in [(100900, 1), (101799, 1), (101800, 2)]:
+                with patch.object(pool.time, "time", return_value=stamp):
+                    pool.maintain()
+                    self.assertEqual(refresh.call_count, calls)
+            probe.assert_not_called()
+        self.assertEqual(search_pool.execute(lambda value: {"used": value["id"]}), {"used": second})
+
+    def test_mass_outage_checks_each_login_once_then_probes_in_turn(self):
+        import wb_search_pool as search_pool
+        self.configure_mass_outage()
+        config = search_pool.settings()
+        eligible = config["working"][1:] + config["reserve"]
 
         def check(value, **kwargs):
-            result = next(results)
+            result = {"state": "antibot", "status": 498}
             pool.record_health(value, result)
             return result
-        results = iter([{"state": "antibot", "status": 498}, {"state": "healthy", "status": 200}])
+
+        failures = [{"state": "candidate_rejected"}, {"state": "refresh_blocked"}, {"state": "refresh_timeout"}]
         with patch.object(pool, "probe", side_effect=check) as probe, \
-                patch("scripts.wb_session_monitor.refresh_subprocess", return_value={"state": "candidate_rejected"}) as refresh:
+                patch("scripts.wb_session_monitor.refresh_subprocess", side_effect=failures) as refresh:
             with patch.object(pool.time, "time", return_value=100899):
                 pool.maintain()
                 probe.assert_not_called()
+                refresh.assert_not_called()
                 self.assertIn("498", bot._blocked_search_notice(pool.list_sessions()))
-            for stamp, calls in [(100900, 0), (100960, 0), (101799, 0), (101800, 1), (102700, 2)]:
+            for stamp in range(100900, 105401, 900):
                 with patch.object(pool.time, "time", return_value=stamp):
                     pool.maintain()
-                    self.assertEqual(probe.call_count, calls)
-            refresh.assert_called_once()
-        self.assertEqual([call.args[0]["id"] for call in probe.call_args_list], [self.b, self.b])
-        self.assertIsNone(bot._blocked_search_notice(pool.list_sessions()))
-        fetch = Mock(return_value={"position": 3})
-        self.assertEqual(search_pool.execute(fetch), {"position": 3})
-        self.assertEqual(fetch.call_args.args[0]["id"], self.b)
+        self.assertEqual([call.kwargs["session_id"] for call in refresh.call_args_list], eligible)
+        self.assertEqual([call.args[0]["id"] for call in probe.call_args_list], eligible)
+
+    def test_mass_outage_reserve_serves_search_when_primaries_need_confirmation(self):
+        import wb_search_pool as search_pool
+        self.configure_mass_outage()
+        config = search_pool.settings()
+        reserve = config["reserve"][0]
+        with pool.connection() as db:
+            db.execute("UPDATE sessions SET status_code=NULL WHERE id=?", (self.a,))
+
+        def resume(session_id, *, pool_revision):
+            if session_id != reserve:
+                return {"state": "login_required"}
+            pool.publish(session_id, bundle("standby"), expected_revision=pool_revision)
+            return {"state": "refreshed"}
+
+        with patch("scripts.wb_session_monitor.refresh_subprocess", side_effect=resume):
+            for stamp in (100900, 100960, 101020):
+                with patch.object(pool.time, "time", return_value=stamp):
+                    pool.maintain()
+        (self.directory / "search_pool").mkdir(exist_ok=True)
+        assigned = [search_pool.select(config, index) for index in range(3)]
+        self.assertEqual([value["id"] for value in assigned if value], [reserve])
+        self.assertEqual(search_pool.execute(lambda value: {"used": value["id"]}), {"used": reserve})
+
+    def test_mass_outage_server_delay_does_not_advance_the_login(self):
+        self.configure_mass_outage()
+
+        def limited(session_id, *, pool_revision):
+            error = {"error_state": "rate_limited", "status_code": 429, "retry_after": 2100}
+            recovery.recover(error, pool.generation(), allow_refresh=False)
+            return {"state": "candidate_rejected", "verification": {"state": "rate_limited", "retry_after": 2100}}
+
+        with patch("scripts.wb_session_monitor.refresh_subprocess", side_effect=limited) as refresh, \
+                patch.object(pool, "probe") as probe:
+            for stamp, calls in [(100900, 1), (102999, 1), (103000, 2)]:
+                with patch.object(pool.time, "time", return_value=stamp):
+                    pool.maintain()
+                    self.assertEqual(refresh.call_count, calls)
+            probe.assert_not_called()
+        self.assertEqual([call.kwargs["session_id"] for call in refresh.call_args_list], [self.b, self.b])
 
     def test_waiting_rpc_keeps_priority_while_a_pool_session_is_healthy(self):
         self.configure_blocked_search_pool()
