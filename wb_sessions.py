@@ -480,7 +480,7 @@ def check_and_activate(sid):
 
 
 def blocked_search_check(rows, pool):
-    """Return one unchanged credential and the earliest check after a pool-wide 498."""
+    """Return the one session due for maintenance after a pool-wide 498."""
     if not pool:
         return None
     by_id = {row["id"]: row for row in rows}
@@ -498,6 +498,34 @@ def blocked_search_check(rows, pool):
     return rejected[0], due_at
 
 
+def _resume_blocked_login(row):
+    """Try the saved WB.ID once per outage, even with no working search session."""
+    from scripts.wb_session_monitor import refresh_subprocess
+
+    # A verified login changes revision, a successful search changes success_at.
+    # Keep the attempt across scheduler ticks and bot restarts.
+    attempt = json.dumps([row["id"], row["revision"], row["success_at"]])
+    with connection() as db:
+        previous = db.execute("SELECT value FROM settings WHERE key='pool_resume'").fetchone()
+        if previous and previous["value"] == attempt:
+            return False
+
+    # The browser worker acquires the session lock and verifies the revision.
+    outcome = refresh_subprocess(session_id=row["id"], pool_revision=row["revision"])
+    state = outcome["state"]
+    if state in ("refreshed", "busy", "paused", "stale"):
+        return True
+    if state == "login_required":
+        record_health(row, {"state": "login_required", "started_at": row["checked_at"]})
+        return True
+    with connection() as db:
+        db.execute("INSERT OR REPLACE INTO settings VALUES('pool_resume', ?)", (attempt,))
+        db.execute("""UPDATE sessions SET retry_at=MAX(retry_at, ?)
+                      WHERE id=? AND revision=? AND checked_at=?""",
+                   (time.time() + CHECK_INTERVAL, row["id"], row["revision"], row["checked_at"]))
+    return True
+
+
 def _recover_blocked_search_pool(rows, pause):
     from wb_search_pool import settings
 
@@ -508,7 +536,7 @@ def _recover_blocked_search_pool(rows, pause):
     blocked = blocked_search_check(rows, pool)
     if blocked:
         row, due_at = blocked
-        if pause or now < due_at:
+        if pause or now < due_at or _resume_blocked_login(row):
             return True
     else:
         if pause:

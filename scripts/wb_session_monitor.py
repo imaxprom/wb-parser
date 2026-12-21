@@ -169,7 +169,7 @@ def probe(*, reload=True, full=False, sku=0):
                 "elapsed_ms": round((time.monotonic() - started) * 1000)}
 
 
-def _resume_context(ctx, page, bot, save_session, directory, value=None):
+def _resume_context(ctx, page, bot, save_session, directory, value=None, *, wait_for_redirect=False):
     """Wait through redirects before deciding that the saved login needs input."""
     account_selected = consent_accepted = False
     started = time.monotonic()
@@ -177,7 +177,10 @@ def _resume_context(ctx, page, bot, save_session, directory, value=None):
     phone_observations = 0
     while time.monotonic() - started < 75:
         has_tokens, _ = bot._wb_context_has_auth_tokens(ctx, page)
-        if has_tokens and urlsplit(page.url).hostname in ("wildberries.ru", "www.wildberries.ru"):
+        location = urlsplit(page.url)
+        # A saved browser can still have old storefront data on the login form.
+        on_login = wait_for_redirect and location.path.startswith("/security/login")
+        if has_tokens and not on_login and location.hostname in ("wildberries.ru", "www.wildberries.ru"):
             cookies = {c["name"]: c["value"] for c in ctx.cookies()}
             storage = page.evaluate("() => Object.fromEntries(Object.entries(localStorage))")
             candidate = {"cookies": cookies, "localStorage": storage}
@@ -218,7 +221,7 @@ def _resume_context(ctx, page, bot, save_session, directory, value=None):
     return {"state": "refresh_blocked", "reason": "browser_did_not_resume", "diagnostics": details}
 
 
-def resume_login(session_id=None):
+def resume_login(session_id=None, *, pool_revision=None):
     """Resume an already authorized WB.ID account, validate before publishing."""
     # Reuse the same helpers as the proven interactive flow, without its SMS
     # or Telegram callbacks. Importing bot does not start polling/scheduling.
@@ -237,8 +240,25 @@ def resume_login(session_id=None):
             except BlockingIOError:
                 return {"state": "busy"}
             value = wb_sessions.snapshot(value["id"])
-            state = bot._clean_wb_login_state(value.get("login", {})) or bot._clean_wb_login_state(value.get("browser", {}))
+            if pool_revision:
+                import wb_search_recovery as recovery
+                from wb_search_pool import settings
+                blocked = wb_sessions.blocked_search_check(wb_sessions.list_sessions(), settings())
+                if (value.get("revision") != pool_revision or not blocked
+                        or blocked[0]["id"] != session_id):
+                    return {"state": "stale"}
+                if time.time() < blocked[1] or recovery.cooldown_error(wb_sessions.generation()):
+                    return {"state": "paused"}
+            state = None
+            for source in ("login", "browser"):
+                saved = value.get(source, {})
+                identity = bot._clean_wb_login_state(saved)
+                if identity:
+                    state = saved if pool_revision else identity
+                    break
         else:
+            if pool_revision:
+                return {"state": "stale"}
             lock = stack.enter_context((directory / "wb_session_refresh.lock").open("a+"))
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
             state = bot._load_clean_wb_login_state(str(directory / "wb_login_working_state.json"))
@@ -251,6 +271,8 @@ def resume_login(session_id=None):
             return {"state": "refresh_error", "reason": "no_display"}
         try:
             with sync_playwright() as playwright:
+                if pool_revision:
+                    return _check_saved_browser(playwright, display, state, value, bot, _save_session)
                 browser = playwright.chromium.launch(
                     headless=False, env={**os.environ, "DISPLAY": display},
                     args=["--disable-blink-features=AutomationControlled"],
@@ -275,10 +297,39 @@ def resume_login(session_id=None):
             bot._stop_wb_virtual_display(display_process)
 
 
-def refresh_subprocess(session_id=None):
+def _check_saved_browser(playwright, display, state, value, bot, save_session):
+    """Open the existing session in a standard browser, with one verified result."""
+    import wb_search_recovery as recovery
+
+    browser = playwright.chromium.launch(headless=False, env={**os.environ, "DISPLAY": display})
+    try:
+        ctx = browser.new_context(storage_state=state)
+        page = ctx.new_page()
+        response = page.goto("https://www.wildberries.ru/security/login", timeout=30000,
+                             wait_until="domcontentloaded")
+        if not response:
+            return {"state": "refresh_error"}
+        delay = retry_after_seconds(response.headers.get("retry-after"))
+        if response.status == 429 or delay:
+            error = {"error_state": "rate_limited", "status_code": response.status, "retry_after": delay}
+            recovery.recover(error, recovery.session_generation(), allow_refresh=False)
+            return {"state": "paused"}
+        if not response.ok:
+            return {"state": "refresh_blocked"}
+        save = partial(save_session, session_id=value["id"], expected_revision=value["revision"],
+                       verified={"state": "healthy", "status": 200})
+        return _resume_context(ctx, page, bot, save, Path(config.DATA_DIR), value=value,
+                               wait_for_redirect=True)
+    finally:
+        browser.close()
+
+
+def refresh_subprocess(session_id=None, *, pool_revision=None):
     command = [sys.executable, str(Path(__file__).resolve()), "--refresh"]
     if session_id:
         command.extend(["--session-id", session_id])
+    if pool_revision:
+        command.extend(["--pool-revision", pool_revision])
     child = subprocess.Popen(command,
                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                              text=True, start_new_session=True)
@@ -454,13 +505,14 @@ def main():
     parser.add_argument("--output", type=Path, default=Path(config.DATA_DIR) / "session-observation")
     parser.add_argument("--refresh", action="store_true")
     parser.add_argument("--session-id")
+    parser.add_argument("--pool-revision")
     parser.add_argument("--once", action="store_true")
     args = parser.parse_args()
     os.umask(0o077)
     logging.basicConfig(level=logging.ERROR, stream=sys.stderr)
     if args.refresh:
         try:
-            result = resume_login(args.session_id)
+            result = resume_login(args.session_id, pool_revision=args.pool_revision)
         except Exception as error:
             result = {"state": "refresh_error", "error_type": type(error).__name__}
         print(json.dumps(result))
