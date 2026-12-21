@@ -479,26 +479,51 @@ def check_and_activate(sid):
         return {"state": "switched"}
 
 
-def _recover_blocked_search_pool(rows):
+def blocked_search_check(rows, pool):
+    """Return one unchanged credential and the earliest check after a pool-wide 498."""
+    if not pool:
+        return None
+    by_id = {row["id"]: row for row in rows}
+    rejected = []
+    for sid in pool["working"] + pool["reserve"]:
+        row = by_id.get(sid)
+        if not row or not row["revision"] or row["state"] == "login_required":
+            continue
+        if row["state"] != "antibot" or row["status_code"] != 498:
+            return None
+        rejected.append(row)
+    if not rejected:
+        return None
+    due_at = max(max(row["checked_at"] + CHECK_INTERVAL, row["retry_at"]) for row in rejected)
+    return rejected[0], due_at
+
+
+def _recover_blocked_search_pool(rows, pause):
     from wb_search_pool import settings
 
     pool = settings()
     if not pool:
         return False
-    members = set(pool["working"] + pool["reserve"])
     now = time.time()
-    configured = [row for row in rows if row["id"] in members and row["revision"]]
-    if any(row["state"] == "healthy" and row["retry_at"] <= now for row in configured):
-        return False
-
-    due = [
-        row for row in configured
-        if row["state"] in ("network_error", "antibot") and 0 < row["retry_at"] <= now
-    ]
-    if not due:
-        return False
-
-    row = min(due, key=lambda row: row["retry_at"])
+    blocked = blocked_search_check(rows, pool)
+    if blocked:
+        row, due_at = blocked
+        if pause or now < due_at:
+            return True
+    else:
+        if pause:
+            return False
+        members = set(pool["working"] + pool["reserve"])
+        configured = [row for row in rows if row["id"] in members and row["revision"]]
+        if any(row["state"] == "healthy" and row["retry_at"] <= now for row in configured):
+            return False
+        due = [
+            row for row in configured
+            if row["state"] in ("network_error", "antibot") and 0 < row["retry_at"] <= now
+        ]
+        if not due:
+            return False
+        row = min(due, key=lambda row: row["retry_at"])
     try:
         with lock("slot_" + row["id"], blocking=False):
             with connection() as db:
@@ -533,7 +558,7 @@ def maintain():
     try:
         with lock("maintenance", blocking=False):
             rows = list_sessions()
-            if not recovery.cooldown_error(generation()) and _recover_blocked_search_pool(rows):
+            if _recover_blocked_search_pool(rows, recovery.cooldown_error(generation())):
                 return
             if not allowed()[0]:
                 return

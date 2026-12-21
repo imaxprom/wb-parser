@@ -2298,6 +2298,15 @@ def _wb_sessions_navigation(page, pages, prefix):
     return [buttons] if buttons else []
 
 
+def _blocked_search_notice(rows):
+    from wb_search_pool import settings
+    blocked = wb_sessions.blocked_search_check(rows, settings())
+    if blocked:
+        return ("⏸ Поиск приостановлен. WB отклонил запросы доступных поисковых сессий (498). "
+                "Следующая фоновая проверка — не раньше " + _session_age(blocked[1]) + ".")
+    return None
+
+
 def _build_wb_sessions_view(page=0):
     import wb_search_recovery as recovery
     rows = wb_sessions.list_sessions()
@@ -2333,6 +2342,9 @@ def _build_wb_sessions_view(page=0):
             lines.append("⏳ Проверки ожидают восстановления авторизации.")
         else:
             lines.append("⏳ Общая пауза до " + _session_age(pause.get("retry_at")))
+    notice = _blocked_search_notice(rows)
+    if notice:
+        lines.append(notice)
     if position_queue._store:
         counts = position_queue._store.counts()
         waiting = sum(n for state, n in counts.items() if state not in ("done", "cancelled"))
@@ -3335,7 +3347,10 @@ async def _maintain_wb_sessions():
             if line not in lines:
                 lines.append(line)
         rows = wb_sessions.list_sessions()
-        if rows and not any(r["state"] == "healthy" for r in rows):
+        notice = _blocked_search_notice(rows)
+        if notice:
+            lines.append(notice)
+        elif rows and not any(r["state"] == "healthy" for r in rows):
             lines.append("Нет подтверждённых рабочих сессий. Задания сохраняются; проверьте вход.")
         text = "🔐 WB-сессии\n" + "\n".join(lines) + "\nПодробности — в настройках бота."
         for owner in owners:

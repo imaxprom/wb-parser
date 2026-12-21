@@ -333,6 +333,34 @@ class SessionPoolTest(unittest.TestCase):
         row = next(row for row in pool.list_sessions() if row["id"] == self.a)
         self.assertEqual((row["state"], row["retry_at"]), ("healthy", 0))
 
+    def test_mass_498_waits_then_checks_same_login_until_search_returns(self):
+        import wb_search_pool as search_pool
+        self.configure_blocked_search_pool()
+        with pool.connection() as db:
+            db.execute("UPDATE sessions SET state='antibot',status_code=498,retry_at=100060")
+            db.execute("UPDATE sessions SET state='login_required' WHERE id=?", (self.a,))
+        outsider = pool.create()
+        pool.publish(outsider, bundle("outside"))
+        def check(value, **kwargs):
+            result = next(results)
+            pool.record_health(value, result)
+            return result
+        results = iter([{"state": "antibot", "status": 498}, {"state": "healthy", "status": 200}])
+        with patch.object(pool, "probe", side_effect=check) as probe:
+            with patch.object(pool.time, "time", return_value=100899):
+                pool.maintain()
+                probe.assert_not_called()
+                self.assertIn("498", bot._blocked_search_notice(pool.list_sessions()))
+            for stamp, calls in [(100900, 1), (100960, 1), (101799, 1), (101800, 2)]:
+                with patch.object(pool.time, "time", return_value=stamp):
+                    pool.maintain()
+                    self.assertEqual(probe.call_count, calls)
+        self.assertEqual([call.args[0]["id"] for call in probe.call_args_list], [self.b, self.b])
+        self.assertIsNone(bot._blocked_search_notice(pool.list_sessions()))
+        fetch = Mock(return_value={"position": 3})
+        self.assertEqual(search_pool.execute(fetch), {"position": 3})
+        self.assertEqual(fetch.call_args.args[0]["id"], self.b)
+
     def test_waiting_rpc_keeps_priority_while_a_pool_session_is_healthy(self):
         self.configure_blocked_search_pool()
         with pool.connection() as db:
