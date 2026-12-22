@@ -64,6 +64,8 @@ class WbLoginCompletionBrowserTest(unittest.TestCase):
         status = 200
         if url == "https://www.wildberries.ru/lk":
             body = storefront
+            if self.mode == "account_only":
+                body = storefront.split("setTimeout")[0] + "localStorage.setItem('_sys_auth', 'auth');</script>"
             if self.mode == "lk_denied":
                 status, body = 403, "<h1>Доступ ограничен</h1>"
         elif url == "https://www.wildberries.ru/" and self.mode in ("incomplete", "lk_denied"):
@@ -129,6 +131,40 @@ class WbLoginCompletionBrowserTest(unittest.TestCase):
         self.assertEqual(self.requests.count("https://www.wildberries.ru/lk"), 1)
         self.assertEqual(pool.snapshot(), self.before)
         self.assertTrue(pool.snapshot(self.reserve)["revision"])
+
+    def test_signed_in_direct_account_requires_real_search_validation(self):
+        self.mode = "account_only"
+        self.page.goto("https://www.wildberries.ru/lk")
+        with patch.object(config, "WB_PROXIES", []), patch.object(pool, "probe", return_value={
+                "state": "healthy", "status": 200, "products": 3}) as verify:
+            result = bot._complete_wb_login(self.context, self.page, self.job, Mock(), timeout=.7, poll_ms=25)
+        verify.assert_called_once()
+        self.assertEqual(result["products"], 3)
+        self.assert_reserved_login_published()
+
+    def test_unverified_direct_account_does_not_replace_login(self):
+        from wb_health import WbAntibotError
+        self.mode = "account_only"
+        self.page.goto("https://www.wildberries.ru/lk")
+        with patch.object(config, "WB_PROXIES", []), patch.object(pool, "probe", return_value={
+                "state": "antibot", "status": 498}) as verify, patch.object(bot, "_save_wb_login_debug"):
+            with self.assertRaises(WbAntibotError):
+                bot._complete_wb_login(self.context, self.page, self.job, Mock(), timeout=.7, poll_ms=25)
+            verify.assert_called_once()
+        self.assertEqual(pool.snapshot(), self.before)
+        self.assertIsNone(pool.snapshot(self.reserve)["revision"])
+
+    def test_direct_account_wrong_phone_is_not_checked_or_published(self):
+        self.mode = "account_only"
+        self.page.goto("https://www.wildberries.ru/lk")
+        self.page.evaluate("localStorage.setItem('user-info-test', JSON.stringify({phone: '79991234568'}))")
+        with patch.object(config, "WB_PROXIES", []), patch.object(pool, "probe") as verify, \
+                patch.object(bot, "_save_wb_login_debug"), self.assertRaises(bot.WbLoginError):
+            try:
+                bot._complete_wb_login(self.context, self.page, self.job, Mock(), timeout=.3, poll_ms=25)
+            finally:
+                verify.assert_not_called()
+                self.assertIsNone(pool.snapshot(self.reserve)["revision"])
 
     def test_denied_account_page_never_publishes_or_retries(self):
         self.mode = "lk_denied"

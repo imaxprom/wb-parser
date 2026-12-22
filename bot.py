@@ -408,14 +408,9 @@ def _wb_context_has_auth_tokens(ctx, page) -> tuple[bool, dict]:
         }
         return d;
     }""")
-    checks = {
-        "bearer": bool(ls_data.get("wbx__tokenData")),
-        "pow": bool(ls_data.get("session-pow-token")),
-        "wbaas": bool(cookies.get("x_wbaas_token")),
-        "wbauid": bool(cookies.get("_wbauid")),
-        "sys_auth": ls_data.get("_sys_auth", ""),
-    }
-    return all(checks[key] for key in ("bearer", "pow", "wbaas", "wbauid")), checks
+    from wb_session_runtime import login_material
+    job = _wb_login_target.get()
+    return login_material(page, cookies, ls_data, job.phone if job and job.session_id else None)
 
 
 def _complete_wb_login(ctx, page, job, status_cb, *, timeout=120, poll_ms=1000):
@@ -852,6 +847,11 @@ async def _run_wb_session_job(uid: int, job: WbSessionJob):
             "Вход готов к работе. Статус доступен в разделе «WB-сессии».", parse_mode="HTML")
     except BlockingIOError:
         await bot.send_message(job.chat_id, "Эта сессия уже обслуживается. Повторите немного позже.")
+    except WbAntibotError as error:
+        logger.warning("WB session update failed: reason=search_rejected status=%s", error.status_code)
+        await bot.send_message(job.chat_id,
+            "⚠️ WB открыл сайт после ввода кода, но отклонил проверку поиска. "
+            "Новый вход не опубликован. Прежняя авторизация сохранена.")
     except WbLoginError as error:
         logger.warning("WB session update failed: reason=%s", error.reason)
         await bot.send_message(job.chat_id,

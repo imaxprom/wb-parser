@@ -6,6 +6,7 @@ import os
 import re
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from playwright.sync_api import sync_playwright
 
@@ -38,6 +39,30 @@ def _safe_body_text(page, limit: int = 1600) -> str:
         return ""
 
 
+def login_material(page, cookies, local_storage, bound_phone=None):
+    """Check readiness for validation. Only a successful search can publish a managed login."""
+    checks = {
+        "sys_auth": local_storage.get("_sys_auth", ""),
+        "bearer": bool(local_storage.get("wbx__tokenData")),
+        "pow": bool(local_storage.get("session-pow-token")),
+        "wbaas": bool(cookies.get("x_wbaas_token")),
+        "wbauid": bool(cookies.get("_wbauid")),
+    }
+    base = checks["bearer"] and checks["wbaas"] and checks["wbauid"]
+    if not base or checks["pow"]:
+        return base and checks["pow"], checks
+    # The direct client does not use proxy-only browser metadata. Accept a
+    # signed-in account page for a live check only with the exact bound phone.
+    if not bound_phone or (config.WB_PROXIES and config.WB_PROXIES[0]):
+        return False, checks
+    url = urlsplit(page.url)
+    account = (url.scheme == "https" and url.hostname in ("www.wildberries.ru", "wildberries.ru")
+               and (url.path == "/lk" or url.path.startswith("/lk/"))
+               and checks["sys_auth"] not in ("", "unauth", None)
+               and wb_sessions.phone_from_bundle({"session": {"localStorage": local_storage}}) == bound_phone)
+    return account, checks
+
+
 def _save_session(ctx, page, *, session_id=None, verified=None, expected_revision=None, cancelled=None) -> dict:
     cookies_list = ctx.cookies()
     cookies = {cookie["name"]: cookie["value"] for cookie in cookies_list}
@@ -52,15 +77,11 @@ def _save_session(ctx, page, *, session_id=None, verified=None, expected_revisio
         }"""
     )
 
-    checks = {
-        "sys_auth": local_storage.get("_sys_auth", ""),
-        "bearer": bool(local_storage.get("wbx__tokenData")),
-        "pow": bool(local_storage.get("session-pow-token")),
-        "wbaas": bool(cookies.get("x_wbaas_token")),
-        "wbauid": bool(cookies.get("_wbauid")),
-    }
-    if not all((checks["bearer"], checks["pow"], checks["wbaas"], checks["wbauid"])):
-        raise RuntimeError(f"WB session refresh returned an incomplete session: {checks}")
+    current = wb_sessions.snapshot(session_id) if wb_sessions.enabled() else None
+    bound = current.get("phone") if current and session_id and verified is None else None
+    ready, checks = login_material(page, cookies, local_storage, bound)
+    if not ready:
+        raise RuntimeError("WB session refresh returned an incomplete session")
 
     data_dir = Path(config.DATA_DIR)
     session_data = {
@@ -69,8 +90,7 @@ def _save_session(ctx, page, *, session_id=None, verified=None, expected_revisio
         "localStorage": local_storage,
         "saved_at": time.time(),
     }
-    if wb_sessions.enabled():
-        current = wb_sessions.snapshot(session_id)
+    if current is not None:
         if not current.get("id"):
             raise RuntimeError("Сессия удалена или не выбрана.")
         browser_state = ctx.storage_state()
