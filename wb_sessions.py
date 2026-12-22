@@ -508,22 +508,36 @@ def blocked_search_check(rows, pool):
     return min(rejected, key=next_check), max(map(next_check, rejected))
 
 
-def _resume_blocked_login(row):
-    """Try the saved WB.ID once per outage, even with no working search session."""
+def saved_login_due(row, now):
+    """Only revisit WB.ID after a failed ordinary check and a full interval."""
+    return (row["state"] == "antibot" and row["status_code"] == 498
+            and row["failures"] >= 2 and row["retry_at"] <= now
+            and row["checked_at"] + CHECK_INTERVAL <= now)
+
+
+def _resume_blocked_login(row, *, shared=False, service_back=False):
+    """Allow one saved login during an outage and one after search resumes."""
     from scripts.wb_session_monitor import refresh_subprocess
 
     # A verified login changes revision, a successful search changes success_at.
     # Track each session separately. Older releases stored only the last attempt.
     key = "pool_resume:" + row["id"]
-    attempt = json.dumps([row["id"], row["revision"], row["success_at"]])
+    identity = [row["id"], row["revision"], row["success_at"]]
+    after_recovery = json.dumps(identity + ["available"])
+    attempt = after_recovery if service_back else json.dumps(identity)
     with connection() as db:
-        if db.execute("SELECT 1 FROM settings WHERE key IN (?, 'pool_resume') AND value=?",
-                      (key, attempt)).fetchone():
+        if db.execute("SELECT 1 FROM settings WHERE key IN (?, 'pool_resume') AND value IN (?, ?)",
+                      (key, attempt, after_recovery)).fetchone():
             return False
 
     # The browser worker acquires the session lock and verifies the revision.
     outcome = refresh_subprocess(session_id=row["id"], pool_revision=row["revision"])
     state = outcome["state"]
+    if shared:
+        logger.info("WB saved login result=%s status=%s", state,
+                    outcome.get("status") or outcome.get("verification", {}).get("status"))
+        if state == "busy":
+            return None
     if state in ("refreshed", "busy", "paused", "stale"):
         return True
     verification = outcome.get("verification", {})
@@ -534,7 +548,8 @@ def _resume_blocked_login(row):
         # so the search lane can still use a verified reserve.
         record_health(row, {"state": "login_required", "status": row["status_code"],
                             "started_at": row["checked_at"]})
-        return True
+        if not shared:
+            return True
     with connection() as db:
         db.execute("INSERT OR REPLACE INTO settings VALUES(?, ?)", (key, attempt))
         db.execute("""UPDATE sessions SET retry_at=MAX(retry_at, ?)
@@ -551,8 +566,7 @@ def _recover_blocked_search_pool(rows, pool, pause):
     blocked = blocked_search_check(rows, pool)
     if blocked:
         row, due_at = blocked
-        # A 498 does not establish that the saved login has expired. Test
-        # the saved search session after the pool pause, without opening WB.ID.
+        # A first 498 alone does not establish that the saved login expired.
         if pause or now < due_at or (not shared and _resume_blocked_login(row)):
             return True
     else:
@@ -580,7 +594,7 @@ def _recover_blocked_search_pool(rows, pool, pause):
     if shared:
         # Older maintenance passes replaced the search response with a browser
         # phone prompt. A previously verified snapshot can still pass a normal
-        # search check. Never initiate a login, retry a 401/403 or waive a delay.
+        # search check. A phone prompt alone never triggers an automatic login.
         overdue = [r for r in rows if r["revision"] and r["success_at"]
                    and 0 < r["retry_at"] <= now and r["checked_at"] + CHECK_INTERVAL <= now
                    and ((r["state"] == "login_required" and r["status_code"] in (None, 498))
@@ -593,6 +607,13 @@ def _recover_blocked_search_pool(rows, pool, pause):
     # The owner may be waiting for a code in the oldest slot. Skip locked
     # snapshots, but stop after one actual check regardless of the result.
     for row in candidates:
+        if shared and saved_login_due(row, now):
+            resumed = _resume_blocked_login(row, shared=True,
+                                            service_back=any(search_ready(r, now) for r in rows))
+            if resumed is None:
+                continue
+            if resumed:
+                return True
         try:
             with lock("slot_" + row["id"], blocking=False):
                 with connection() as db:
@@ -637,6 +658,11 @@ def maintain():
                 if row["active"] and not (pool and pool.get("all_sessions")):
                     continue
                 if not row["revision"] or row["state"] == "login_required":
+                    continue
+                if (pool and pool.get("all_sessions") and row["state"] == "antibot"
+                        and row["status_code"] == 498):
+                    # Only the ordered pass above handles these. An earlier
+                    # low-priority probe would restart the 15-minute wait.
                     continue
                 due = (row["retry_at"] if row["state"] != "healthy" and row["retry_at"]
                        else row["checked_at"] + CHECK_INTERVAL)

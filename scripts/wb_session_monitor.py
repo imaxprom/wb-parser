@@ -176,7 +176,8 @@ def _resume_context(ctx, page, bot, save_session, directory, value=None, *, wait
     phone_since = None
     phone_observations = 0
     while time.monotonic() - started < 75:
-        has_tokens, _ = bot._wb_context_has_auth_tokens(ctx, page)
+        bound = value.get("phone") if value and wait_for_redirect else None
+        has_tokens, _ = bot._wb_context_has_auth_tokens(ctx, page, bound)
         location = urlsplit(page.url)
         # A saved browser can still have old storefront data on the login form.
         on_login = wait_for_redirect and location.path.startswith("/security/login")
@@ -243,11 +244,18 @@ def resume_login(session_id=None, *, pool_revision=None):
             if pool_revision:
                 import wb_search_recovery as recovery
                 from wb_search_pool import settings
-                blocked = wb_sessions.blocked_search_check(wb_sessions.list_sessions(), settings())
-                if (value.get("revision") != pool_revision or not blocked
-                        or blocked[0]["id"] != session_id):
+                rows = wb_sessions.list_sessions()
+                pool = settings(rows)
+                blocked = wb_sessions.blocked_search_check(rows, pool)
+                if value.get("revision") != pool_revision:
                     return {"state": "stale"}
-                if time.time() < blocked[1] or recovery.cooldown_error(wb_sessions.generation()):
+                if pool and pool.get("all_sessions"):
+                    row = next((r for r in rows if r["id"] == session_id), None)
+                    if not row or not wb_sessions.saved_login_due(row, time.time()):
+                        return {"state": "stale"}
+                elif not blocked or blocked[0]["id"] != session_id:
+                    return {"state": "stale"}
+                if (blocked and time.time() < blocked[1]) or recovery.cooldown_error(wb_sessions.generation()):
                     return {"state": "paused"}
             state = None
             for source in ("login", "browser"):
@@ -315,7 +323,7 @@ def _check_saved_browser(playwright, display, state, value, bot, save_session):
             recovery.recover(error, recovery.session_generation(), allow_refresh=False)
             return {"state": "paused"}
         if not response.ok:
-            return {"state": "refresh_blocked"}
+            return {"state": "refresh_blocked", "status": response.status}
         save = partial(save_session, session_id=value["id"], expected_revision=value["revision"],
                        verified={"state": "healthy", "status": 200})
         return _resume_context(ctx, page, bot, save, Path(config.DATA_DIR), value=value,

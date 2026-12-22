@@ -78,7 +78,7 @@ def _save_session(ctx, page, *, session_id=None, verified=None, expected_revisio
     )
 
     current = wb_sessions.snapshot(session_id) if wb_sessions.enabled() else None
-    bound = current.get("phone") if current and session_id and verified is None else None
+    bound = current.get("phone") if current and session_id else None
     ready, checks = login_material(page, cookies, local_storage, bound)
     if not ready:
         raise RuntimeError("WB session refresh returned an incomplete session")

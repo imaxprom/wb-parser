@@ -538,6 +538,56 @@ class SessionPoolTest(unittest.TestCase):
         row = next(r for r in pool.list_sessions() if r["id"] == self.b)
         self.assertEqual((row["state"], row["status_code"]), ("antibot", 498))
 
+    def test_shared_saved_login_after_failed_check_and_return_of_service(self):
+        import wb_search_pool as search_pool
+        pool.atomic_json(self.directory / "wb_search_pool.json", {"enabled": True, "all_sessions": True})
+        with pool.connection() as db:
+            db.execute("UPDATE sessions SET checked_at=100000,success_at=100000")
+            db.execute("UPDATE sessions SET state='antibot',status_code=498,failures=2,retry_at=100060 WHERE id=?", (self.b,))
+            attempt = json.dumps([self.b, pool.snapshot(self.b)["revision"], 100000.0])
+            db.execute("INSERT INTO settings VALUES(?, ?)", ("pool_resume:" + self.b, attempt))
+
+        def resume(session_id, *, pool_revision):
+            self.assertEqual(session_id, self.b)
+            pool.publish(session_id, bundle("verified"), expected_revision=pool_revision)
+            return {"state": "refreshed"}
+
+        with patch("scripts.wb_session_monitor.refresh_subprocess", side_effect=resume) as refresh, \
+                patch.object(pool, "probe") as probe, pacing.client_scope("rpc"), pacing.bot_priority():
+            with patch.object(pool.time, "time", return_value=100899):
+                pool.maintain()
+                refresh.assert_not_called()
+            recovery._save({"session_saved_at": pool.generation(), "server_delay": True, "retry_at": 101200})
+            with patch.object(pool.time, "time", return_value=100900):
+                pool.maintain()
+                refresh.assert_not_called()
+            with patch.object(pool.time, "time", return_value=101200):
+                pool.maintain()
+                refresh.assert_called_once()
+                probe.assert_not_called()
+                with search_pool.lane(search_pool.settings()) as index:
+                    self.assertEqual(search_pool.select(search_pool.settings(), index, [self.a])["id"], self.b)
+
+    def test_shared_browser_failure_does_not_repeat_or_stop_saved_session_checks(self):
+        pool.atomic_json(self.directory / "wb_search_pool.json", {"enabled": True, "all_sessions": True})
+        with pool.connection() as db:
+            db.execute("UPDATE sessions SET checked_at=100000,success_at=100000,state='antibot',status_code=498,failures=2,retry_at=100060")
+        with patch("scripts.wb_session_monitor.refresh_subprocess",
+                   side_effect=[{"state":"busy"}, {"state":"login_required"}, {"state":"refresh_blocked"}]) as refresh, \
+                patch.object(pool, "probe", side_effect=self.probe_ok) as probe:
+            with patch.object(pool.time, "time", return_value=100900):
+                pool.maintain()
+                self.assertEqual([x.kwargs["session_id"] for x in refresh.call_args_list], [self.a, self.b])
+                probe.assert_not_called()
+            with patch.object(pool.time, "time", return_value=100960):
+                pool.maintain()
+                self.assertEqual(refresh.call_count, 3)
+                probe.assert_not_called()
+            with patch.object(pool.time, "time", return_value=101860):
+                pool.maintain()
+                self.assertEqual(refresh.call_count, 3)
+                self.assertEqual(probe.call_args.args[0]["id"], self.a)
+
     def test_waiting_rpc_keeps_priority_while_a_pool_session_is_healthy(self):
         self.configure_blocked_search_pool()
         with pool.connection() as db:

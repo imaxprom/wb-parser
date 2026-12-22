@@ -398,7 +398,7 @@ def _save_wb_session_from_context(ctx, page) -> dict:
                          cancelled=job.cancel_event.is_set if job else None)
 
 
-def _wb_context_has_auth_tokens(ctx, page) -> tuple[bool, dict]:
+def _wb_context_has_auth_tokens(ctx, page, bound_phone=None) -> tuple[bool, dict]:
     cookies = {c["name"]: c["value"] for c in ctx.cookies()}
     ls_data = page.evaluate("""() => {
         var d = {};
@@ -410,7 +410,7 @@ def _wb_context_has_auth_tokens(ctx, page) -> tuple[bool, dict]:
     }""")
     from wb_session_runtime import login_material
     job = _wb_login_target.get()
-    return login_material(page, cookies, ls_data, job.phone if job and job.session_id else None)
+    return login_material(page, cookies, ls_data, job.phone if job and job.session_id else bound_phone)
 
 
 def _complete_wb_login(ctx, page, job, status_cb, *, timeout=120, poll_ms=1000):
