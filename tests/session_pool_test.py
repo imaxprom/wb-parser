@@ -508,6 +508,24 @@ class SessionPoolTest(unittest.TestCase):
             browser.assert_not_called()
         self.assertEqual(pool.snapshot(self.a), before)
 
+    def test_shared_outage_while_owner_waits_for_code_skips_busy_profile(self):
+        pool.atomic_json(self.directory / "wb_search_pool.json", {"enabled": True, "all_sessions": True})
+        with pool.connection() as db:
+            db.execute("UPDATE sessions SET state='antibot',status_code=498,checked_at=100000,retry_at=100060")
+            db.execute("UPDATE sessions SET checked_at=99900 WHERE id=?", (self.a,))
+        before = pool.snapshot(self.a)
+        with pool.lock("slot_" + self.a), patch.object(pool, "probe", side_effect=self.probe_ok) as check, \
+                pacing.client_scope("rpc"), pacing.bot_priority():
+            with patch.object(pool.time, "time", return_value=100899):
+                pool.maintain()
+                check.assert_not_called()
+            with patch.object(pool.time, "time", return_value=100900):
+                pool.maintain()
+                check.assert_called_once()
+                self.assertEqual(check.call_args.args[0]["id"], self.b)
+                self.assertEqual(pool.snapshot(self.a), before)
+        self.assertEqual([r["state"] for r in pool.list_sessions()], ["antibot", "healthy"])
+
     def test_shared_498_keeps_search_status(self):
         pool.atomic_json(self.directory / "wb_search_pool.json", {"enabled": True, "all_sessions": True})
         with pool.connection() as db:

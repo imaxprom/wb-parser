@@ -585,26 +585,30 @@ def _recover_blocked_search_pool(rows, pool, pause):
                    and 0 < r["retry_at"] <= now and r["checked_at"] + CHECK_INTERVAL <= now
                    and ((r["state"] == "login_required" and r["status_code"] in (None, 498))
                         or (r["state"] == "antibot" and r["status_code"] == 498))]
-        if row:
+        if row and row not in overdue:
             overdue.append(row)
-        row = min(overdue, key=lambda r: r["checked_at"], default=None)
-    if row is None:
-        return False
-    try:
-        with lock("slot_" + row["id"], blocking=False):
-            with connection() as db:
-                current = db.execute("SELECT state,retry_at,checked_at FROM sessions WHERE id=? AND revision=?",
-                                     (row["id"], row["revision"])).fetchone()
-            if (not current or current["state"] != row["state"] or current["checked_at"] != row["checked_at"]
-                    or current["retry_at"] > time.time()):
-                return True
-            value = snapshot(row["id"])
-            if value.get("revision") == row["revision"]:
-                # One overdue health check can run even with waiting ADS requests.
-                probe(value, priority=True)
-    except BlockingIOError:
-        pass
-    return True
+        candidates = sorted(overdue, key=lambda r: r["checked_at"])
+    else:
+        candidates = [row] if row else []
+    # The owner may be waiting for a code in the oldest slot. Skip locked
+    # snapshots, but stop after one actual check regardless of the result.
+    for row in candidates:
+        try:
+            with lock("slot_" + row["id"], blocking=False):
+                with connection() as db:
+                    current = db.execute("SELECT state,retry_at,checked_at FROM sessions WHERE id=? AND revision=?",
+                                         (row["id"], row["revision"])).fetchone()
+                if (not current or current["state"] != row["state"] or current["checked_at"] != row["checked_at"]
+                        or current["retry_at"] > time.time()):
+                    return True
+                value = snapshot(row["id"])
+                if value.get("revision") == row["revision"]:
+                    # One overdue health check can run even with waiting ADS requests.
+                    probe(value, priority=True)
+        except BlockingIOError:
+            continue
+        return True
+    return bool(candidates)
 
 
 def maintain():
