@@ -265,5 +265,19 @@ class ParallelTest(unittest.TestCase):
             check.assert_called_once()
             self.assertTrue(pool.execute(lambda _: self.fail("search during server delay"))["local_pause"])
 
+    def test_stale_session_does_not_shorten_mass_outage_pause(self):
+        sessions.atomic_json(self.root / "wb_search_pool.json", {"enabled": True, "all_sessions": True})
+        with sessions.connection() as db:
+            db.execute("UPDATE sessions SET checked_at=1 WHERE id=?", (self.ids[0],))
+            db.execute("UPDATE sessions SET state='antibot', status_code=498, checked_at=100000, "
+                       "retry_at=100060 WHERE id<>?", (self.ids[0],))
+        with patch.object(sessions, "probe") as check:
+            with patch.object(sessions.time, "time", return_value=100899):
+                sessions.maintain()
+                check.assert_not_called()
+            with patch.object(sessions.time, "time", return_value=100900):
+                sessions.maintain()
+                self.assertEqual(check.call_args.args[0]["id"], self.ids[0])
+
 
 if __name__=='__main__': unittest.main(verbosity=2)

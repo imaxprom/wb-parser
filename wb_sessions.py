@@ -562,6 +562,12 @@ def _recover_blocked_search_pool(rows, pool, pause):
             row = min(healthy, key=lambda r: r["checked_at"])
             if not pool.get("all_sessions") or search_ready(row, now):
                 return False
+            # Adding stale profiles must not shorten a running pool-wide pause.
+            if not any(search_ready(r, now) for r in healthy) and any(
+                r["state"] == "antibot" and r["status_code"] == 498
+                and max(r["checked_at"] + CHECK_INTERVAL, r["retry_at"]) > now for r in configured
+            ):
+                return True
         else:
             due = [r for r in configured if r["state"] in ("network_error", "antibot")
                    and 0 < r["retry_at"] <= now]
