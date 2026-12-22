@@ -454,6 +454,72 @@ class SessionPoolTest(unittest.TestCase):
             probe.assert_not_called()
         self.assertEqual([call.kwargs["session_id"] for call in refresh.call_args_list], [self.b, self.b])
 
+    def test_shared_outage_uses_saved_session_and_preserves_hold(self):
+        import wb_search_pool as search_pool
+        pool.atomic_json(self.directory / "wb_search_pool.json", {"enabled": True, "all_sessions": True})
+        with pool.connection() as db:
+            db.execute("UPDATE sessions SET state='antibot',status_code=498,checked_at=100000,retry_at=100060")
+        before = pool.snapshot(self.a)
+
+        def verify(value, **kwargs):
+            if value["id"] == self.a:
+                status = {"state": "antibot", "status": 498}
+                pool.record_health(value, status)
+                return status
+            return self.probe_ok(value)
+
+        with patch("scripts.wb_session_monitor.refresh_subprocess") as browser, \
+                patch.object(pool, "probe", side_effect=verify) as probe, \
+                pacing.client_scope("rpc"), pacing.bot_priority():
+            for stamp, count in [(100899, 0), (100900, 1), (101799, 1), (101800, 2)]:
+                with patch.object(pool.time, "time", return_value=stamp):
+                    pool.maintain()
+                    self.assertEqual(probe.call_count, count)
+            browser.assert_not_called()
+            with patch.object(pool.time, "time", return_value=101801):
+                self.assertEqual(search_pool.execute(lambda value: {"used": value["id"]}), {"used": self.b})
+        self.assertEqual(pool.snapshot(self.a), before)
+
+    def test_shared_prompt_recheck_obeys_auth_and_server_pause(self):
+        import wb_search_pool as search_pool
+        pool.atomic_json(self.directory / "wb_search_pool.json", {"enabled": True, "all_sessions": True})
+        with pool.connection() as db:
+            db.execute("UPDATE sessions SET state='login_required',status_code=NULL,checked_at=90000,retry_at=99200 WHERE id=?", (self.a,))
+            db.execute("UPDATE sessions SET state='antibot',status_code=498,checked_at=100000,retry_at=100060 WHERE id=?", (self.b,))
+        before = pool.snapshot(self.a)
+        with patch("scripts.wb_session_monitor.refresh_subprocess") as browser, \
+                patch.object(pool, "probe", side_effect=self.probe_ok) as check, \
+                pacing.client_scope("rpc"), pacing.bot_priority():
+            with patch.object(pool.time, "time", return_value=100899):
+                pool.maintain()
+                check.assert_not_called()
+            recovery._save({"session_saved_at": pool.generation(), "server_delay": True, "retry_at": 101200})
+            with patch.object(pool.time, "time", return_value=100900):
+                pool.maintain()
+                check.assert_not_called()
+            with patch.object(pool.time, "time", return_value=101200):
+                pool.maintain()
+                self.assertEqual(check.call_args.args[0]["id"], self.a)
+                self.assertEqual(search_pool.execute(lambda value: {"used": value["id"]}), {"used": self.a})
+                with pool.connection() as db:
+                    db.execute("UPDATE sessions SET state='login_required',status_code=401 WHERE id=?", (self.b,))
+                pool.maintain()
+                check.assert_called_once()
+            browser.assert_not_called()
+        self.assertEqual(pool.snapshot(self.a), before)
+
+    def test_shared_498_keeps_search_status(self):
+        pool.atomic_json(self.directory / "wb_search_pool.json", {"enabled": True, "all_sessions": True})
+        with pool.connection() as db:
+            db.execute("UPDATE sessions SET checked_at=checked_at-950 WHERE id=?", (self.b,))
+        response = SimpleNamespace(status_code=498, headers={})
+        with patch("scripts.wb_session_monitor.refresh_subprocess", return_value={"state": "login_required"}) as browser, \
+                patch.object(positions.curl_requests, "get", return_value=response):
+            pool.maintain()
+            browser.assert_not_called()
+        row = next(r for r in pool.list_sessions() if r["id"] == self.b)
+        self.assertEqual((row["state"], row["status_code"]), ("antibot", 498))
+
     def test_waiting_rpc_keeps_priority_while_a_pool_session_is_healthy(self):
         self.configure_blocked_search_pool()
         with pool.connection() as db:

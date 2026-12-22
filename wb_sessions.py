@@ -547,10 +547,13 @@ def _recover_blocked_search_pool(rows, pool, pause):
     if not pool:
         return False
     now = time.time()
+    shared = pool.get("all_sessions")
     blocked = blocked_search_check(rows, pool)
     if blocked:
         row, due_at = blocked
-        if pause or now < due_at or _resume_blocked_login(row):
+        # A 498 does not establish that the saved login has expired. Test
+        # the saved search session after the pool pause, without opening WB.ID.
+        if pause or now < due_at or (not shared and _resume_blocked_login(row)):
             return True
     else:
         if pause:
@@ -560,8 +563,10 @@ def _recover_blocked_search_pool(rows, pool, pause):
         healthy = [r for r in configured if r["state"] == "healthy" and r["retry_at"] <= now]
         if healthy:
             row = min(healthy, key=lambda r: r["checked_at"])
-            if not pool.get("all_sessions") or search_ready(row, now):
+            if not shared:
                 return False
+            if search_ready(row, now):
+                row = None
             # Adding stale profiles must not shorten a running pool-wide pause.
             if not any(search_ready(r, now) for r in healthy) and any(
                 r["state"] == "antibot" and r["status_code"] == 498
@@ -571,9 +576,20 @@ def _recover_blocked_search_pool(rows, pool, pause):
         else:
             due = [r for r in configured if r["state"] in ("network_error", "antibot")
                    and 0 < r["retry_at"] <= now]
-            if not due:
-                return False
-            row = min(due, key=lambda r: r["retry_at"])
+            row = min(due, key=lambda r: r["retry_at"], default=None)
+    if shared:
+        # Older maintenance passes replaced the search response with a browser
+        # phone prompt. A previously verified snapshot can still pass a normal
+        # search check. Never initiate a login, retry a 401/403 or waive a delay.
+        overdue = [r for r in rows if r["revision"] and r["success_at"]
+                   and 0 < r["retry_at"] <= now and r["checked_at"] + CHECK_INTERVAL <= now
+                   and ((r["state"] == "login_required" and r["status_code"] in (None, 498))
+                        or (r["state"] == "antibot" and r["status_code"] == 498))]
+        if row:
+            overdue.append(row)
+        row = min(overdue, key=lambda r: r["checked_at"], default=None)
+    if row is None:
+        return False
     try:
         with lock("slot_" + row["id"], blocking=False):
             with connection() as db:
@@ -627,14 +643,18 @@ def maintain():
                     break
                 try:
                     with lock("slot_" + row["id"], blocking=False):
-                        result = probe(snapshot(row["id"]), emergency=urgent)
+                        value = snapshot(row["id"])
+                        result = probe(value, emergency=urgent)
+                    if pool and pool.get("all_sessions") and result.get("status") == 498:
+                        # Keep a temporary search refusal eligible for periodic checks.
+                        return
                     if result["state"] == "healthy" and urgent:
                         check_and_activate(row["id"])
                     elif result["state"] in ("auth_expired", "antibot"):
                         from scripts.wb_session_monitor import refresh_subprocess
                         outcome = refresh_subprocess(session_id=row["id"])
                         if outcome.get("state") == "login_required":
-                            record_health(snapshot(row["id"]), {"state": "login_required"})
+                            record_health(value, {"state": "login_required", "status": result.get("status")})
                 except BlockingIOError:
                     continue
     except BlockingIOError:
