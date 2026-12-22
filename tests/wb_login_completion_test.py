@@ -61,8 +61,13 @@ class WbLoginCompletionBrowserTest(unittest.TestCase):
         document.cookie = '_wbauid=test; path=/';
         setTimeout(() => localStorage.setItem('session-pow-token', 'test-pow'), 200);
         </script>"""
+        status = 200
         if url == "https://www.wildberries.ru/lk":
             body = storefront
+            if self.mode == "lk_denied":
+                status, body = 403, "<h1>Доступ ограничен</h1>"
+        elif url == "https://www.wildberries.ru/" and self.mode in ("incomplete", "lk_denied"):
+            body = storefront.split("setTimeout")[0] + "localStorage.setItem('_sys_auth', 'auth');</script>"
         elif url == "https://www.wildberries.ru/":
             body = "<h1>Войти</h1>"  # Premature navigation loses the OAuth flow.
         elif self.mode == "wbid_tokens":
@@ -80,12 +85,14 @@ class WbLoginCompletionBrowserTest(unittest.TestCase):
             };
             </script>"""
             action = {
+                "incomplete": "location.href = 'https://www.wildberries.ru/';",
+                "lk_denied": "location.href = 'https://www.wildberries.ru/';",
                 "consent": "setTimeout(consent, 150);",
                 "account": "document.body.innerHTML = '<button class=account-select-button>Подтверждённый аккаунт</button>'; document.querySelector('button').onclick = consent;",
                 "rejected": "document.body.innerHTML = '<p>Неверный код</p>';",
             }[self.mode]
             body = body.replace("MODE_ACTION", action)
-        route.fulfill(status=200, content_type="text/html; charset=utf-8", body=body)
+        route.fulfill(status=status, content_type="text/html; charset=utf-8", body=body)
 
     def enter_code(self):
         self.page.goto("https://id.wb.ru/confirm")
@@ -113,6 +120,25 @@ class WbLoginCompletionBrowserTest(unittest.TestCase):
         self.enter_code()
         self.finish()
         self.assert_reserved_login_published()
+
+    def test_logged_in_storefront_waiting_for_completion_opens_account_once(self):
+        self.mode = "incomplete"
+        self.enter_code()
+        with patch.object(bot, "_WB_ACCOUNT_CHECK_DELAY", .1, create=True):
+            self.finish()
+        self.assertEqual(self.requests.count("https://www.wildberries.ru/lk"), 1)
+        self.assertEqual(pool.snapshot(), self.before)
+        self.assertTrue(pool.snapshot(self.reserve)["revision"])
+
+    def test_denied_account_page_never_publishes_or_retries(self):
+        self.mode = "lk_denied"
+        self.enter_code()
+        with patch.object(bot, "_WB_ACCOUNT_CHECK_DELAY", .1, create=True), self.assertRaises(bot.WbLoginError) as raised:
+            self.finish()
+        self.assertEqual(raised.exception.reason, "account_unavailable")
+        self.assertEqual(self.requests.count("https://www.wildberries.ru/lk"), 1)
+        self.assertEqual(pool.snapshot(), self.before)
+        self.assertIsNone(pool.snapshot(self.reserve)["revision"])
 
     def test_explicit_wrong_code_does_not_publish_or_replace_active_login(self):
         self.mode = "rejected"

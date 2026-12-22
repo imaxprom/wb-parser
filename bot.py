@@ -236,10 +236,15 @@ _wb_session_jobs: dict[int, WbSessionJob] = {}
 _wb_login_target = ContextVar("wb_login_target", default=None)
 
 
+_WB_ACCOUNT_CHECK_DELAY = 10
+
+
 class WbLoginError(RuntimeError):
     MESSAGES = {
         "code_rejected": "WB отклонил код или срок его действия истёк. Обновите сессию и введите новый код.",
         "completion_timeout": "WB не завершил авторизацию после кода: подтверждение доступа или выдача токенов не закончились. Повторите обновление сессии.",
+        "account_unavailable": "WB не открыл личный кабинет после ввода кода. Проверка нового входа остановлена.",
+        "storefront_incomplete": "После ввода кода WB открыл сайт, но не завершил подготовку сессии. Новый код автоматически не запрашивался.",
         "cancelled": "Обновление сессии отменено.",
     }
 
@@ -420,6 +425,8 @@ def _complete_wb_login(ctx, page, job, status_cb, *, timeout=120, poll_ms=1000):
     account_selected = consent_accepted = False
     checks = {}
     last_stage = None
+    storefront_since = None
+    account_checked = False
     http_errors = []
 
     def response_received(response):
@@ -444,6 +451,8 @@ def _complete_wb_login(ctx, page, job, status_cb, *, timeout=120, poll_ms=1000):
                 if host in ("www.wildberries.ru", "wildberries.ru"):
                     ready, checks = _wb_context_has_auth_tokens(ctx, page)
                     stage = "storefront_tokens"
+                    if last_stage != stage:
+                        storefront_since = time.monotonic()
                 elif host == "id.wb.ru":
                     stage = "wbid_redirect"
                     action = _wb_saved_login_action(page, account_selected=account_selected,
@@ -467,7 +476,30 @@ def _complete_wb_login(ctx, page, job, status_cb, *, timeout=120, poll_ms=1000):
             if ready:
                 status_cb("💾 Авторизация завершена. Проверяю и сохраняю сессию WB…")
                 return _save_wb_session_from_context(ctx, page)
+            # After a completed WB.ID redirect the homepage can stay open
+            # indefinitely. Check the actual account once in this same browser.
+            if (stage == "storefront_tokens" and not account_checked
+                    and time.monotonic() - storefront_since >= _WB_ACCOUNT_CHECK_DELAY
+                    and checks.get("sys_auth") not in ("", "unauth", None)
+                    and all(checks.get(key) for key in ("bearer", "wbaas", "wbauid"))
+                    and urlsplit(page.url).path in ("", "/")):
+                from wb_health import is_antibot_response
+                if is_antibot_response(None, body) or any(
+                        e["status"] in ANTIBOT_HTTP_STATUSES | RATE_LIMIT_HTTP_STATUSES | {401}
+                        for e in http_errors):
+                    raise WbLoginError("account_unavailable")
+                account_checked = True
+                status_cb("WB открыл сайт после кода. Проверяю личный кабинет в этом же браузере…")
+                try:
+                    account = page.goto("https://www.wildberries.ru/lk", timeout=30000,
+                                        wait_until="domcontentloaded")
+                except BrowserError as error:
+                    raise WbLoginError("account_unavailable") from error
+                if not account or not account.ok or is_antibot_response(account.status, _safe_body_text(page)):
+                    raise WbLoginError("account_unavailable")
             page.wait_for_timeout(poll_ms)
+        if last_stage == "storefront_tokens" and checks.get("bearer"):
+            raise WbLoginError("storefront_incomplete")
         raise WbLoginError("completion_timeout")
     except Exception as error:
         reason = error.reason if isinstance(error, WbLoginError) else type(error).__name__
