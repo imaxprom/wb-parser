@@ -1,4 +1,4 @@
-"""Three durable search lanes and explicitly configured standby credentials.
+"""Three search lanes shared by registered sessions or a fixed roster.
 
 Only account identifiers are persisted here. Credentials remain immutable bundles
 owned by wb_sessions. A failed lane may borrow a reserve; a 429 never does so.
@@ -16,13 +16,20 @@ import wb_sessions
 import wb_search_recovery as recovery
 
 
-def settings():
+LANE_COUNT = 3
+
+
+def settings(rows=None):
     value = wb_sessions.read_json(Path(config.DATA_DIR) / "wb_search_pool.json")
+    if value.get("enabled") is True and value.get("all_sessions") is True:
+        if rows is None:
+            rows = wb_sessions.list_sessions()
+        return {"all_sessions": True, "working": [r["id"] for r in rows if r["revision"]], "reserve": []}
     working, reserve = value.get("working", []), value.get("reserve", [])
     if not isinstance(working, list) or not isinstance(reserve, list):
         return None
     ids = working + reserve
-    if (value.get("enabled") is not True or len(working) != 3 or not reserve
+    if (value.get("enabled") is not True or len(working) != LANE_COUNT or not reserve
             or any(not isinstance(s, str) or not s.isalnum() for s in ids)
             or len(set(ids)) != len(ids)):
         return None
@@ -49,7 +56,7 @@ def lane(configured):
         if paused():
             yield None
             return
-        for index in range(len(configured["working"])):
+        for index in range(LANE_COUNT):
             handle = (directory / f"lane-{index}.lock").open("a+")
             try:
                 fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -67,33 +74,55 @@ def lane(configured):
     yield None
 
 
+def _available_sessions(directory, index, slots, rows):
+    """An idle lane's last assignment must not prevent use by a different lane."""
+    for other, sid in enumerate(slots):
+        if other == index or not sid:
+            continue
+        with (directory / f"lane-{other}.lock").open("a+") as handle:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                continue
+            slots[other] = None
+    now = time.time()
+    return sorted((sid for sid, row in rows.items() if wb_sessions.search_ready(row, now)),
+                  key=lambda sid: rows[sid]["checked_at"])
+
+
 def select(configured, index, excluded=()):
     """Called while the lane is owned. Never assign a reserve to two lanes."""
     directory = Path(config.DATA_DIR) / "search_pool"
     path = directory / "state.json"
-    fingerprint = hashlib.sha256(json.dumps(configured, sort_keys=True).encode()).hexdigest()
+    shared = configured.get("all_sessions")
+    # Membership can change while another process owns a lane.
+    fingerprint = "all_sessions" if shared else hashlib.sha256(json.dumps(configured, sort_keys=True).encode()).hexdigest()
     with (directory / "state.lock").open("a+") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         state = wb_sessions.read_json(path)
         slots = state.get("slots") if state.get("config") == fingerprint else None
-        if not isinstance(slots, list) or len(slots) != 3:
-            slots = list(configured["working"])
+        if not isinstance(slots, list) or len(slots) != LANE_COUNT:
+            slots = [None] * LANE_COUNT if shared else list(configured["working"])
+        else:
+            slots = slots.copy()
         rows = {s["id"]: s for s in wb_sessions.list_sessions()}
         def healthy(sid):
             row = rows.get(sid, {})
             return (sid not in excluded and row.get("state") == "healthy"
                     and row.get("revision") and (row.get("retry_at") or 0) <= time.time())
-        # Return a recovered primary to work, making the standby available again.
-        primary = configured["working"][index]
-        primary_health = rows.get(primary, {})
-        credential_failure = (primary_health.get("state") in ("antibot", "auth_expired", "login_required")
-                              and primary_health.get("status_code") in (401, 403, 498))
-        already_borrowed = slots[index] in configured["reserve"]
-        candidates = [primary]
-        if already_borrowed:
-            candidates.append(slots[index])
-        if credential_failure:
-            candidates.extend(configured["reserve"])
+        if shared:
+            candidates = _available_sessions(directory, index, slots, rows)
+        else:
+            # Return a recovered primary to work, making the standby available again.
+            primary = configured["working"][index]
+            primary_health = rows.get(primary, {})
+            credential_failure = (primary_health.get("state") in ("antibot", "auth_expired", "login_required")
+                                  and primary_health.get("status_code") in (401, 403, 498))
+            candidates = [primary]
+            if slots[index] in configured["reserve"]:
+                candidates.append(slots[index])
+            if credential_failure:
+                candidates.extend(configured["reserve"])
         occupied = {sid for n, sid in enumerate(slots) if n != index}
         chosen = next((sid for sid in candidates if sid not in occupied and healthy(sid)), None)
         next_slots = slots.copy()
@@ -136,6 +165,8 @@ def execute(fetch):
             if item.get("error_state") not in ("antibot", "auth_expired") or item.get("status_code") not in (401, 403, 498):
                 return item
             wb_sessions.record_health(selected, {"state": item["error_state"], "status": item["status_code"]})
+            if configured.get("all_sessions"):
+                return item
             excluded.add(selected["id"])
         return busy()
 

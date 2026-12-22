@@ -480,6 +480,11 @@ def check_and_activate(sid):
         return {"state": "switched"}
 
 
+def search_ready(row, now):
+    return (bool(row["revision"]) and row["state"] == "healthy" and row["retry_at"] <= now
+            and row["checked_at"] > now - 2 * CHECK_INTERVAL)
+
+
 def blocked_search_check(rows, pool):
     """Return the one session due for maintenance after a pool-wide 498."""
     if not pool:
@@ -538,10 +543,7 @@ def _resume_blocked_login(row):
     return True
 
 
-def _recover_blocked_search_pool(rows, pause):
-    from wb_search_pool import settings
-
-    pool = settings()
+def _recover_blocked_search_pool(rows, pool, pause):
     if not pool:
         return False
     now = time.time()
@@ -555,27 +557,28 @@ def _recover_blocked_search_pool(rows, pause):
             return False
         members = set(pool["working"] + pool["reserve"])
         configured = [row for row in rows if row["id"] in members and row["revision"]]
-        if any(row["state"] == "healthy" and row["retry_at"] <= now for row in configured):
-            return False
-        due = [
-            row for row in configured
-            if row["state"] in ("network_error", "antibot") and 0 < row["retry_at"] <= now
-        ]
-        if not due:
-            return False
-        row = min(due, key=lambda row: row["retry_at"])
+        healthy = [r for r in configured if r["state"] == "healthy" and r["retry_at"] <= now]
+        if healthy:
+            row = min(healthy, key=lambda r: r["checked_at"])
+            if not pool.get("all_sessions") or search_ready(row, now):
+                return False
+        else:
+            due = [r for r in configured if r["state"] in ("network_error", "antibot")
+                   and 0 < r["retry_at"] <= now]
+            if not due:
+                return False
+            row = min(due, key=lambda r: r["retry_at"])
     try:
         with lock("slot_" + row["id"], blocking=False):
             with connection() as db:
-                current = db.execute("SELECT state,retry_at FROM sessions WHERE id=? AND revision=?",
+                current = db.execute("SELECT state,retry_at,checked_at FROM sessions WHERE id=? AND revision=?",
                                      (row["id"], row["revision"])).fetchone()
-            if (not current or current["state"] not in ("network_error", "antibot")
-                    or not 0 < current["retry_at"] <= time.time()):
+            if (not current or current["state"] != row["state"] or current["checked_at"] != row["checked_at"]
+                    or current["retry_at"] > time.time()):
                 return True
             value = snapshot(row["id"])
             if value.get("revision") == row["revision"]:
-                # Waiting RPC cannot use the pool. Recheck one due credential
-                # through the ordinary cooldown and HTTP admission checks.
+                # One overdue health check can run even with waiting ADS requests.
                 probe(value, priority=True)
     except BlockingIOError:
         pass
@@ -586,6 +589,7 @@ def maintain():
     """One low-priority pass; auth-paused jobs may use recovery priority."""
     import wb_search_pacing as pacing
     import wb_search_recovery as recovery
+    from wb_search_pool import settings
     if not enabled():
         return
     def allowed():
@@ -598,12 +602,15 @@ def maintain():
     try:
         with lock("maintenance", blocking=False):
             rows = list_sessions()
-            if _recover_blocked_search_pool(rows, recovery.cooldown_error(generation())):
+            pool = settings(rows)
+            if _recover_blocked_search_pool(rows, pool, recovery.cooldown_error(generation())):
                 return
             if not allowed()[0]:
                 return
             for row in rows:
-                if row["active"] or not row["revision"] or row["state"] == "login_required":
+                if row["active"] and not (pool and pool.get("all_sessions")):
+                    continue
+                if not row["revision"] or row["state"] == "login_required":
                     continue
                 due = (row["retry_at"] if row["state"] != "healthy" and row["retry_at"]
                        else row["checked_at"] + CHECK_INTERVAL)

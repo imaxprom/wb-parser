@@ -225,5 +225,45 @@ class ParallelTest(unittest.TestCase):
             sessions.atomic_json(self.root/'wb_search_pool.json',{'enabled':True,'working':working,'reserve':reserve})
             self.assertIsNone(pool.settings())
 
+    def test_all_sessions_share_three_lanes_and_follow_the_registry(self):
+        sessions.atomic_json(self.root / "wb_search_pool.json", {"enabled": True, "all_sessions": True})
+        for i in range(4, 6):
+            sid = sessions.create()
+            sessions.publish(sid, self.bundle(i))
+            self.ids.append(sid)
+        unfinished = sessions.create()
+        self.assertEqual(pool.settings()["working"], self.ids)
+        self.assertNotIn(unfinished, pool.settings()["working"])
+        barrier = threading.Barrier(3)
+
+        def fetch(selected):
+            barrier.wait(timeout=5)
+            return {"id": selected["id"]}
+
+        with concurrent.futures.ThreadPoolExecutor(3) as executor:
+            results = [executor.submit(pool.execute, fetch) for _ in range(3)]
+            current = [future.result(timeout=10)["id"] for future in results]
+        self.assertEqual(len(set(current)), 3)
+        self.assertEqual(len(list((self.root / "search_pool").glob("lane-*.lock"))), 3)
+        for _ in range(3):
+            current.append(pool.execute(lambda item: {"id": item["id"]})["id"])
+        self.assertCountEqual(current, self.ids)
+        sessions.remove(self.ids[-1])
+        self.assertEqual(pool.settings()["working"], self.ids[:-1])
+
+    def test_all_sessions_validate_old_bot_login_and_observe_server_pause(self):
+        sessions.atomic_json(self.root / "wb_search_pool.json", {"enabled": True, "all_sessions": True})
+        with sessions.connection() as db:
+            db.execute("UPDATE sessions SET checked_at=1 WHERE id=?", (self.ids[0],))
+        self.assertNotEqual(pool.select(pool.settings(), 0)["id"], self.ids[0])
+        with patch.object(sessions, "probe") as check, pacing.client_scope("rpc"), pacing.bot_priority():
+            sessions.maintain()
+            self.assertEqual(check.call_args.args[0]["id"], self.ids[0])
+            recovery.recover({"error_state": "rate_limited", "status_code": 429}, sessions.generation(),
+                             allow_refresh=False)
+            sessions.maintain()
+            check.assert_called_once()
+            self.assertTrue(pool.execute(lambda _: self.fail("search during server delay"))["local_pause"])
+
 
 if __name__=='__main__': unittest.main(verbosity=2)

@@ -2300,7 +2300,7 @@ def _wb_sessions_navigation(page, pages, prefix):
 
 def _blocked_search_notice(rows):
     from wb_search_pool import settings
-    blocked = wb_sessions.blocked_search_check(rows, settings())
+    blocked = wb_sessions.blocked_search_check(rows, settings(rows))
     if blocked:
         return ("⏸ Поиск приостановлен. WB отклонил запросы доступных поисковых сессий (498). "
                 "Следующая фоновая проверка — не раньше " + _session_age(blocked[1]) + ".")
@@ -2309,21 +2309,37 @@ def _blocked_search_notice(rows):
 
 def _build_wb_sessions_view(page=0):
     import wb_search_recovery as recovery
+    from wb_search_pool import settings
     rows = wb_sessions.list_sessions()
+    pool = settings(rows)
+    shared = pool and pool.get("all_sessions")
+    now = time.time()
     visible, page, pages = _wb_sessions_page(rows, page)
     current_page = "wb_sessions" if page == 0 else "wb_sessions_page_" + str(page)
     lines = ["🔐 <b>WB-сессии</b>", "Автопереключение включено. Сессий: " + str(len(rows))]
+    if shared:
+        ready = sum(1 for row in rows if wb_sessions.search_ready(row, now))
+        lines.append(f"Поиск ADS · готовы {ready} из {len(pool['working'])} подключённых")
     if pages > 1:
         lines.append(f"Страница {page + 1} из {pages}")
     lines.append("")
     buttons = []
     for row in visible:
         label = _SESSION_STATES.get(row["state"], "ожидает проверки")
-        if row["state"] == "healthy" and row["checked_at"] < time.time() - 2 * wb_sessions.CHECK_INTERVAL:
+        if row["state"] == "healthy" and row["checked_at"] <= now - 2 * wb_sessions.CHECK_INTERVAL:
             label = "давно не проверялась"
-        icon = "🟢" if row["active"] and row["state"] == "healthy" else "🟡" if row["state"] == "healthy" else "⚪"
+        if shared:
+            role = "ADS" if row["revision"] else "вход не завершён"
+            if row["active"]:
+                role += " и бот"
+            icon = "🟢" if wb_sessions.search_ready(row, now) else "⚪"
+            action = "✅ Для бота" if row["active"] else "Выбрать для бота"
+        else:
+            role = "рабочая" if row["active"] else "резерв"
+            icon = "🟢" if row["active"] and row["state"] == "healthy" else "🟡" if row["state"] == "healthy" else "⚪"
+            action = "✅ Рабочая" if row["active"] else "Сделать рабочей"
         session_label = _wb_session_label(row)
-        lines.extend([f"{icon} <b>{escape(session_label)}</b> — {'рабочая' if row['active'] else 'резерв'} · {label}",
+        lines.extend([f"{icon} <b>{escape(session_label)}</b> — {role} · {label}",
                       "Проверена: " + _session_age(row["checked_at"]),
                       "Последний успех: " + _session_age(row["success_at"])])
         if row["status_code"] and row["status_code"] != 200:
@@ -2333,7 +2349,7 @@ def _build_wb_sessions_view(page=0):
         buttons.append([
             InlineKeyboardButton(text=session_label + " · Проверить", callback_data="wbslot_check_" + sid),
             InlineKeyboardButton(text="Обновить", callback_data="wbslot_login_" + sid),
-            InlineKeyboardButton(text="✅ Рабочая" if row["active"] else "Сделать рабочей",
+            InlineKeyboardButton(text=action,
                                  callback_data=current_page if row["active"] else "wbslot_activate_" + sid),
         ])
     pause = recovery.cooldown_error(recovery.session_generation())
@@ -2352,7 +2368,8 @@ def _build_wb_sessions_view(page=0):
     buttons.extend(_wb_sessions_navigation(page, pages, "wb_sessions_page_"))
     buttons.append([InlineKeyboardButton(text="➕ Добавить сессию", callback_data="wb_session_add")])
     if any(not row["active"] for row in rows):
-        buttons.append([InlineKeyboardButton(text="Удалить резервную сессию", callback_data="wb_session_delete_menu")])
+        buttons.append([InlineKeyboardButton(text="Удалить сессию" if shared else "Удалить резервную сессию",
+                                             callback_data="wb_session_delete_menu")])
     buttons.append([InlineKeyboardButton(text="Обновить список", callback_data=current_page),
                     InlineKeyboardButton(text="⬅️ Настройки", callback_data="go_settings")])
     return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=buttons)
@@ -2405,7 +2422,7 @@ async def wb_sessions_menu(callback: CallbackQuery, state: FSMContext):
     if callback.data == "wb_session_delete_menu" or callback.data.startswith("wb_session_delete_page_"):
         reserves = [row for row in wb_sessions.list_sessions() if not row["active"]]
         visible, page, pages = _wb_sessions_page(reserves, page)
-        text = "Выбери резервную сессию для удаления." if reserves else "Резервных сессий для удаления нет."
+        text = "Выбери сессию для удаления." if reserves else "Нет доступных для удаления сессий."
         if pages > 1:
             text += f"\nСтраница {page + 1} из {pages}"
         keyboard = InlineKeyboardMarkup(inline_keyboard=[
