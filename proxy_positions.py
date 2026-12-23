@@ -257,7 +257,12 @@ def _log_search_498(response):
     """Log only fixed labels from the refusal, never response content or headers."""
     content = getattr(response, "content", b"")
     body = content[:65536].decode("utf-8", errors="ignore").lower() if isinstance(content, bytes) else ""
+    # A regular storefront can mention "antibot" too. Check the challenge page separately.
+    challenge = "/challenges/antibot/" in body
     signals = {
+        "wb_challenge": challenge,
+        "antibot_reference": not challenge and "antibot" in body,
+        "challenge_reference": not challenge and "challenge" in body,
         "suspicious_activity": "подозрительн" in body and "активност" in body,
         "browser_check": "проверяем браузер" in body or "проверка браузера" in body or "проверяем ваш браузер" in body,
         "robot_check": "не робот" in body or "not a robot" in body,

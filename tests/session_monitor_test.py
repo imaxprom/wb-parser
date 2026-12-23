@@ -29,6 +29,14 @@ class SessionMonitorTest(unittest.TestCase):
         self.assertIn("signals=suspicious_activity page_wait=83", logs.output[0])
         self.assertNotIn("private-", str(logs.output))
 
+    def test_search_498_distinguishes_challenge_from_storefront_reference(self):
+        for path, label in (("/challenges/antibot/", "wb_challenge"), ("/antibot/", "antibot_reference")):
+            response = SimpleNamespace(content=f'<html><script src="{path}private"></script>'.encode())
+            with self.assertLogs(proxy_positions.logger, "WARNING") as logs:
+                proxy_positions._log_search_498(response)
+            self.assertIn(f"signals={label} page_wait=None format=html", logs.output[0])
+            self.assertNotIn("private", logs.output[0])
+
     def _login_window(self, phone_visible, token_ready, action_ready=lambda t: False):
         clock = [0]
         page = Mock()
