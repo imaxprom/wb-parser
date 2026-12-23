@@ -520,6 +520,18 @@ def _resume_markers(row):
     return json.dumps(identity), json.dumps(identity + ["available"])
 
 
+def _start_pool_outage(rows):
+    # Keep prior attempts counted while search is down. Once another profile
+    # succeeds, allow one saved login for this recovery, even on the same revision.
+    markers = []
+    for row in rows:
+        if row["revision"] and row["state"] == "antibot" and row["status_code"] == 498:
+            attempt, available = _resume_markers(row)
+            markers.append((attempt, "pool_resume:" + row["id"], available))
+    with connection() as db:
+        db.executemany("UPDATE settings SET value=? WHERE key=? AND value=?", markers)
+
+
 def _resume_blocked_login(row, *, shared=False, service_back=False):
     """Allow one saved login during an outage and one after search resumes."""
     from scripts.wb_session_monitor import refresh_subprocess
@@ -571,6 +583,8 @@ def _recover_blocked_search_pool(rows, pool, pause):
     blocked = blocked_search_check(rows, pool)
     if blocked:
         row, due_at = blocked
+        if shared:
+            _start_pool_outage(rows)
         # A first 498 alone does not establish that the saved login expired.
         if pause or now < due_at or (not shared and _resume_blocked_login(row)):
             return True

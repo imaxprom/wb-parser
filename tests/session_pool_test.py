@@ -635,6 +635,40 @@ class SessionPoolTest(unittest.TestCase):
             self.assertEqual(refresh.call_args.kwargs["session_id"], self.b)
             check.assert_not_called()
 
+    def test_completed_renewal_from_previous_outage_does_not_disable_next_recovery(self):
+        pool.atomic_json(self.directory / "wb_search_pool.json", {"enabled": True, "all_sessions": True})
+        with pool.connection() as db:
+            db.execute("UPDATE sessions SET checked_at=100000,success_at=99000,state='antibot',"
+                       "status_code=498,failures=3,retry_at=100060")
+            db.execute("UPDATE sessions SET checked_at=99500 WHERE id=?", (self.b,))
+            marker = json.dumps([self.b, pool.snapshot(self.b)["revision"], 99000.0, "available"])
+            db.execute("INSERT INTO settings VALUES(?, ?)", ("pool_resume:" + self.b, marker))
+
+        def reject(value, **kwargs):
+            result = {"state": "antibot", "status": 498}
+            pool.record_health(value, result)
+            return result
+
+        with patch("scripts.wb_session_monitor.refresh_subprocess", return_value={"state": "refresh_blocked"}) as refresh, \
+                patch.object(pool, "probe", side_effect=reject) as check:
+            with patch.object(pool.time, "time", return_value=100500):
+                pool.maintain()
+                refresh.assert_not_called()
+                check.assert_not_called()
+            # A different profile comes back, the old one retains its own delay.
+            with patch.object(pool.time, "time", return_value=100901):
+                self.probe_ok(pool.snapshot(self.a))
+                pool.maintain()
+                refresh.assert_called_once()
+                self.assertEqual(refresh.call_args.kwargs["session_id"], self.b)
+                check.assert_not_called()
+            with patch.object(pool.time, "time", return_value=101802):
+                self.probe_ok(pool.snapshot(self.a))
+                pool.maintain()
+                refresh.assert_called_once()
+                check.assert_called_once()
+                self.assertEqual(check.call_args.args[0]["id"], self.b)
+
     def test_waiting_rpc_keeps_priority_while_a_pool_session_is_healthy(self):
         self.configure_blocked_search_pool()
         with pool.connection() as db:
