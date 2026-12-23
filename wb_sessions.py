@@ -515,6 +515,11 @@ def saved_login_due(row, now):
             and row["checked_at"] + CHECK_INTERVAL <= now)
 
 
+def _resume_markers(row):
+    identity = [row["id"], row["revision"], row["success_at"]]
+    return json.dumps(identity), json.dumps(identity + ["available"])
+
+
 def _resume_blocked_login(row, *, shared=False, service_back=False):
     """Allow one saved login during an outage and one after search resumes."""
     from scripts.wb_session_monitor import refresh_subprocess
@@ -522,9 +527,9 @@ def _resume_blocked_login(row, *, shared=False, service_back=False):
     # A verified login changes revision, a successful search changes success_at.
     # Track each session separately. Older releases stored only the last attempt.
     key = "pool_resume:" + row["id"]
-    identity = [row["id"], row["revision"], row["success_at"]]
-    after_recovery = json.dumps(identity + ["available"])
-    attempt = after_recovery if service_back else json.dumps(identity)
+    attempt, after_recovery = _resume_markers(row)
+    if service_back:
+        attempt = after_recovery
     with connection() as db:
         if db.execute("SELECT 1 FROM settings WHERE key IN (?, 'pool_resume') AND value IN (?, ?)",
                       (key, attempt, after_recovery)).fetchone():
@@ -601,7 +606,23 @@ def _recover_blocked_search_pool(rows, pool, pause):
                         or (r["state"] == "antibot" and r["status_code"] == 498))]
         if row and row not in overdue:
             overdue.append(row)
-        candidates = sorted(overdue, key=lambda r: r["checked_at"])
+        if blocked:
+            # Give each profile its first check in this outage. A session already
+            # checked and already offered WB.ID must not consume a second turn
+            # ahead of a pending renewal. Count browser attempts in the rotation.
+            last_success = max(r["success_at"] for r in rows)
+            with connection() as db:
+                attempted = {v for (v,) in db.execute(
+                    "SELECT value FROM settings WHERE key='pool_resume' OR key GLOB 'pool_resume:*'")}
+
+            def order(r):
+                last_action = max(r["checked_at"], r["retry_at"] - CHECK_INTERVAL)
+                repeat = last_action >= last_success and not attempted.isdisjoint(_resume_markers(r))
+                return repeat, last_action
+
+            candidates = sorted(overdue, key=order)
+        else:
+            candidates = sorted(overdue, key=lambda r: r["checked_at"])
     else:
         candidates = [row] if row else []
     # The owner may be waiting for a code in the oldest slot. Skip locked

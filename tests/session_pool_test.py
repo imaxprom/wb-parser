@@ -588,6 +588,53 @@ class SessionPoolTest(unittest.TestCase):
                 self.assertEqual(refresh.call_count, 3)
                 self.assertEqual(probe.call_args.args[0]["id"], self.a)
 
+    def test_shared_outage_fresh_renewal_before_repeating_completed_checks(self):
+        pool.atomic_json(self.directory / "wb_search_pool.json", {"enabled": True, "all_sessions": True})
+        with pool.connection() as db:
+            db.execute("UPDATE sessions SET state='antibot',status_code=498,failures=2,success_at=99000,"
+                       "checked_at=100000,retry_at=100060")
+            db.execute("UPDATE sessions SET success_at=80000,checked_at=98000,retry_at=98060,failures=6 WHERE id=?", (self.a,))
+            mark = json.dumps([self.a, pool.snapshot(self.a)["revision"], 80000.0, "available"])
+            db.execute("INSERT INTO settings VALUES(?, ?)", ("pool_resume:" + self.a, mark))
+
+        def reject(value, **kwargs):
+            result = {"state": "antibot", "status": 498}
+            pool.record_health(value, result)
+            return result
+
+        with patch("scripts.wb_session_monitor.refresh_subprocess", return_value={"state": "refresh_blocked"}) as refresh, \
+                patch.object(pool, "probe", side_effect=reject) as check:
+            with patch.object(pool.time, "time", return_value=100900):
+                pool.maintain()
+                self.assertEqual(check.call_args.args[0]["id"], self.a)
+                refresh.assert_not_called()
+            with patch.object(pool.time, "time", return_value=101800):
+                pool.maintain()
+                refresh.assert_called_once()
+                self.assertEqual(refresh.call_args.kwargs["session_id"], self.b)
+            with patch.object(pool.time, "time", return_value=102699):
+                pool.maintain()
+                check.assert_called_once()
+            with patch.object(pool.time, "time", return_value=102700):
+                pool.maintain()
+                refresh.assert_called_once()
+                self.assertEqual([x.args[0]["id"] for x in check.call_args_list], [self.a, self.a])
+
+    def test_shared_outage_pending_renewal_is_not_stuck_behind_another_cycle(self):
+        pool.atomic_json(self.directory / "wb_search_pool.json", {"enabled": True, "all_sessions": True})
+        with pool.connection() as db:
+            db.execute("UPDATE sessions SET state='antibot',status_code=498,failures=2,success_at=99000,"
+                       "checked_at=101000,retry_at=101060")
+            db.execute("UPDATE sessions SET success_at=80000,checked_at=100000,retry_at=100060,failures=7 WHERE id=?", (self.a,))
+            mark = json.dumps([self.a, pool.snapshot(self.a)["revision"], 80000.0, "available"])
+            db.execute("INSERT INTO settings VALUES(?, ?)", ("pool_resume:" + self.a, mark))
+        with patch("scripts.wb_session_monitor.refresh_subprocess", return_value={"state": "refresh_blocked"}) as refresh, \
+                patch.object(pool, "probe") as check, patch.object(pool.time, "time", return_value=101900):
+            pool.maintain()
+            refresh.assert_called_once()
+            self.assertEqual(refresh.call_args.kwargs["session_id"], self.b)
+            check.assert_not_called()
+
     def test_waiting_rpc_keeps_priority_while_a_pool_session_is_healthy(self):
         self.configure_blocked_search_pool()
         with pool.connection() as db:
