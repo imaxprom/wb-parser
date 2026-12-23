@@ -17,6 +17,18 @@ class SessionMonitorTest(unittest.TestCase):
         p = patch.object(monitor.config, "DATA_DIR", temporary.name)
         p.start(); self.addCleanup(p.stop)
 
+    def test_search_498_logs_only_recognized_signals_and_keeps_server_delay(self):
+        response = SimpleNamespace(status_code=498, headers={"Retry-After": "120", "Set-Cookie": "private-cookie"},
+                                   content="Подозрительная активность. Новая попытка через 01:23. private-body".encode())
+        with patch.object(proxy_positions.curl_requests, "get", return_value=response) as request, \
+                patch.object(proxy_positions.wb_search_audit, "record"), \
+                self.assertLogs(proxy_positions.logger, "WARNING") as logs:
+            _, error = proxy_positions._search_unpaced_sync({}, {})
+        request.assert_called_once()
+        self.assertEqual((error["error_state"], error["status_code"], error["retry_after"]), ("antibot", 498, 120))
+        self.assertIn("signals=suspicious_activity page_wait=83", logs.output[0])
+        self.assertNotIn("private-", str(logs.output))
+
     def _login_window(self, phone_visible, token_ready, action_ready=lambda t: False):
         clock = [0]
         page = Mock()

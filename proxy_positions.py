@@ -33,6 +33,7 @@ from wb_health import (
     RATE_LIMIT_HTTP_STATUSES,
     WB_BROWSER_USER_AGENT,
     WB_CURL_IMPERSONATE,
+    parse_challenge_retry_seconds,
     retry_after_seconds,
 )
 
@@ -252,6 +253,27 @@ def _search_sync(headers: dict, params: dict, proxy_url: str = None,
         return {}, exc.error
 
 
+def _log_search_498(response):
+    """Log only fixed labels from the refusal, never response content or headers."""
+    content = getattr(response, "content", b"")
+    body = content[:65536].decode("utf-8", errors="ignore").lower() if isinstance(content, bytes) else ""
+    signals = {
+        "suspicious_activity": "подозрительн" in body and "активност" in body,
+        "browser_check": "проверяем браузер" in body or "проверка браузера" in body or "проверяем ваш браузер" in body,
+        "robot_check": "не робот" in body or "not a robot" in body,
+        "generic_error": "что-то не так" in body,
+        "captcha": "captcha" in body or "капч" in body,
+        "request_limit": "слишком много запросов" in body or "too many requests" in body,
+        "access_limited": "доступ ограничен" in body or "доступ заблокирован" in body,
+        "session_expired": "сессия истекла" in body or "session expired" in body,
+        "authenticate": bool(getattr(response, "headers", {}).get("WWW-Authenticate")),
+    }
+    labels = ",".join(name for name, found in signals.items() if found)
+    kind = "html" if "<html" in body else "json" if body.lstrip().startswith("{") else "other"
+    logger.warning("WB search 498 signals=%s page_wait=%s format=%s",
+                   labels or ("unrecognized" if content else "empty"), parse_challenge_retry_seconds(body), kind)
+
+
 def _search_unpaced_sync(headers: dict, params: dict, proxy_url: str = None,
                          session: curl_requests.Session = None, *, pacing=None) -> tuple[dict, dict | None]:
     """Single search request. Returns (data, classified_error)."""
@@ -297,6 +319,8 @@ def _search_unpaced_sync(headers: dict, params: dict, proxy_url: str = None,
                 "error_message": f"WB rate limit: HTTP {resp.status_code}",
             }
         if resp.status_code in ANTIBOT_HTTP_STATUSES:
+            if resp.status_code == 498:
+                _log_search_498(resp)
             logger.warning("%d anti-bot block", resp.status_code)
             return {}, {
                 **evidence,
