@@ -2,13 +2,14 @@
 
 import fcntl
 import json
+import logging
 import os
 import re
 import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import Error as BrowserError, sync_playwright
 
 import config
 import wb_sessions
@@ -63,19 +64,23 @@ def login_material(page, cookies, local_storage, bound_phone=None):
     return account, checks
 
 
-def _save_session(ctx, page, *, session_id=None, verified=None, expected_revision=None, cancelled=None) -> dict:
-    cookies_list = ctx.cookies()
+def _save_session(ctx, page, *, session_id=None, verified=None, expected_revision=None,
+                  cancelled=None, captured=None) -> dict:
+    if captured:
+        cookies_list, local_storage = captured["cookies"], captured["storage"]
+    else:
+        cookies_list = ctx.cookies()
+        local_storage = page.evaluate(
+            """() => {
+                const data = {};
+                for (let index = 0; index < localStorage.length; index += 1) {
+                    const key = localStorage.key(index);
+                    data[key] = localStorage.getItem(key);
+                }
+                return data;
+            }"""
+        )
     cookies = {cookie["name"]: cookie["value"] for cookie in cookies_list}
-    local_storage = page.evaluate(
-        """() => {
-            const data = {};
-            for (let index = 0; index < localStorage.length; index += 1) {
-                const key = localStorage.key(index);
-                data[key] = localStorage.getItem(key);
-            }
-            return data;
-        }"""
-    )
 
     current = wb_sessions.snapshot(session_id) if wb_sessions.enabled() else None
     bound = current.get("phone") if current and session_id else None
@@ -93,7 +98,24 @@ def _save_session(ctx, page, *, session_id=None, verified=None, expected_revisio
     if current is not None:
         if not current.get("id"):
             raise RuntimeError("Сессия удалена или не выбрана.")
-        browser_state = ctx.storage_state()
+        try:
+            browser_state = ctx.storage_state()
+        except BrowserError:
+            # A manual sign-in may lose Chromium after the account was read.
+            # Never mix the new storefront with an older browser or skip verification.
+            if not (captured and bound and verified is None and page.is_closed()):
+                raise
+            url = urlsplit(captured["url"])
+            if (url.scheme != "https" or url.hostname not in ("www.wildberries.ru", "wildberries.ru")
+                    or wb_sessions.phone_from_bundle({"session": session_data}) != bound
+                    or not any(c["name"] == "wbid-refresh" and c.get("value")
+                               and c.get("domain", "").lstrip(".") == "id.wb.ru" for c in cookies_list)):
+                raise
+            browser_state = {"cookies": cookies_list, "origins": [{
+                "origin": "https://" + url.hostname,
+                "localStorage": [{"name": k, "value": v} for k, v in local_storage.items()],
+            }]}
+            logging.getLogger(__name__).warning("WB browser closed after sign-in, validating captured account")
         candidate = {"session": session_data, "browser": browser_state, "login": browser_state}
         verification = verified or wb_sessions.probe(candidate, emergency=True)
         if verification.get("state") != "healthy":

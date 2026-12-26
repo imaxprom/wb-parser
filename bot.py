@@ -245,6 +245,7 @@ class WbLoginError(RuntimeError):
         "completion_timeout": "WB не завершил авторизацию после кода: подтверждение доступа или выдача токенов не закончились. Повторите обновление сессии.",
         "account_unavailable": "WB не открыл личный кабинет после ввода кода. Проверка нового входа остановлена.",
         "storefront_incomplete": "После ввода кода WB открыл сайт, но не завершил подготовку сессии. Новый код автоматически не запрашивался.",
+        "browser_closed": "Браузер на сервере закрылся до сохранения входа. Повторно отправлять тот же код не нужно.",
         "cancelled": "Обновление сессии отменено.",
     }
 
@@ -389,17 +390,18 @@ def _save_wb_login_debug(page, reason: str) -> dict:
     return result
 
 
-def _save_wb_session_from_context(ctx, page) -> dict:
+def _save_wb_session_from_context(ctx, page, captured=None) -> dict:
     from wb_session_runtime import _save_session
     job = _wb_login_target.get()
     if job and job.cancel_event.is_set():
         raise RuntimeError("Вход отменён.")
-    return _save_session(ctx, page, session_id=job.session_id if job else None,
+    return _save_session(ctx, page, session_id=job.session_id if job else None, captured=captured,
                          cancelled=job.cancel_event.is_set if job else None)
 
 
-def _wb_context_has_auth_tokens(ctx, page, bound_phone=None) -> tuple[bool, dict]:
-    cookies = {c["name"]: c["value"] for c in ctx.cookies()}
+def _wb_context_has_auth_tokens(ctx, page, bound_phone=None, *, capture=None) -> tuple[bool, dict]:
+    cookies_list = ctx.cookies()
+    cookies = {c["name"]: c["value"] for c in cookies_list}
     ls_data = page.evaluate("""() => {
         var d = {};
         for (var i = 0; i < localStorage.length; i++) {
@@ -410,7 +412,10 @@ def _wb_context_has_auth_tokens(ctx, page, bound_phone=None) -> tuple[bool, dict
     }""")
     from wb_session_runtime import login_material
     job = _wb_login_target.get()
-    return login_material(page, cookies, ls_data, job.phone if job and job.session_id else bound_phone)
+    ready, checks = login_material(page, cookies, ls_data, job.phone if job and job.session_id else bound_phone)
+    if ready and capture is not None and job and job.session_id:
+        capture.update(cookies=cookies_list, storage=ls_data, url=page.url)
+    return ready, checks
 
 
 def _complete_wb_login(ctx, page, job, status_cb, *, timeout=120, poll_ms=1000):
@@ -423,6 +428,7 @@ def _complete_wb_login(ctx, page, job, status_cb, *, timeout=120, poll_ms=1000):
     storefront_since = None
     account_checked = False
     http_errors = []
+    captured = {}
 
     def response_received(response):
         host = urlsplit(response.url).hostname
@@ -444,7 +450,7 @@ def _complete_wb_login(ctx, page, job, status_cb, *, timeout=120, poll_ms=1000):
                                                      "код недействителен", "срок действия кода истёк", "срок действия кода истек")):
                     raise WbLoginError("code_rejected")
                 if host in ("www.wildberries.ru", "wildberries.ru"):
-                    ready, checks = _wb_context_has_auth_tokens(ctx, page)
+                    ready, checks = _wb_context_has_auth_tokens(ctx, page, capture=captured)
                     stage = "storefront_tokens"
                     if last_stage != stage:
                         storefront_since = time.monotonic()
@@ -466,11 +472,13 @@ def _complete_wb_login(ctx, page, job, status_cb, *, timeout=120, poll_ms=1000):
                     logger.info("WB login completion: stage=%s host=%s", stage, host)
                     last_stage = stage
             except BrowserError:
+                if page.is_closed():
+                    raise
                 # Navigation can destroy the document while reading it.
                 stage = "navigation"
             if ready:
                 status_cb("💾 Авторизация завершена. Проверяю и сохраняю сессию WB…")
-                return _save_wb_session_from_context(ctx, page)
+                return _save_wb_session_from_context(ctx, page, captured)
             # After a completed WB.ID redirect the homepage can stay open
             # indefinitely. Check the actual account once in this same browser.
             if (stage == "storefront_tokens" and not account_checked
@@ -497,11 +505,13 @@ def _complete_wb_login(ctx, page, job, status_cb, *, timeout=120, poll_ms=1000):
             raise WbLoginError("storefront_incomplete")
         raise WbLoginError("completion_timeout")
     except Exception as error:
+        if isinstance(error, BrowserError) and page.is_closed():
+            raise WbLoginError("browser_closed") from error
         reason = error.reason if isinstance(error, WbLoginError) else type(error).__name__
         logger.warning("WB login completion failed: reason=%s host=%s account_selected=%s consent_accepted=%s checks=%s http_errors=%s",
                        reason, urlsplit(page.url).hostname, account_selected, consent_accepted,
                        {key: bool(value) for key, value in checks.items()}, http_errors)
-        if not job.cancel_event.is_set():
+        if not job.cancel_event.is_set() and not page.is_closed():
             _save_wb_login_debug(page, reason)
         raise
     finally:

@@ -142,6 +142,57 @@ class WbLoginCompletionBrowserTest(unittest.TestCase):
         self.assertEqual(result["products"], 3)
         self.assert_reserved_login_published()
 
+    def finish_with_browser_closed(self, result):
+        self.mode = "account_only"
+        self.context.add_cookies([{"name": "wbid-refresh", "value": "test-refresh",
+                                   "url": "https://id.wb.ru/", "httpOnly": True}])
+        self.page.goto("https://www.wildberries.ru/lk")
+
+        def close_after_sign_in(message):
+            if "Авторизация завершена" in message:
+                self.context.close()
+
+        with patch.object(config, "WB_PROXIES", []), patch.object(pool, "probe", return_value=result) as probe, \
+                patch.object(bot, "_save_wb_login_debug"):
+            try:
+                return bot._complete_wb_login(self.context, self.page, self.job, close_after_sign_in,
+                                              timeout=2, poll_ms=25)
+            finally:
+                self.assertTrue(self.page.is_closed())
+                probe.assert_called_once()
+
+    def test_browser_closed_after_login_still_validates_and_saves_current_account(self):
+        self.finish_with_browser_closed({"state": "healthy", "status": 200, "products": 3})
+        self.assert_reserved_login_published()
+        saved = pool.snapshot(self.reserve)
+        self.assertTrue(bot._clean_wb_login_state(saved["login"]))
+        with self.browser.new_context(storage_state=saved["browser"]) as restored:
+            restored.route("**/*", lambda route: route.fulfill(status=200, content_type="text/html", body="<html/>"))
+            page = restored.new_page()
+            page.goto("https://www.wildberries.ru/lk")
+            self.assertEqual(page.evaluate("localStorage.getItem('wbx__sessionID')"), "new-device")
+
+    def test_browser_closed_and_search_rejected_keeps_previous_revision(self):
+        from wb_health import WbAntibotError
+        pool.publish(self.reserve, {"session": {"cookies": {"_wbauid": "previous"},
+            "localStorage": {"wbx__sessionID": "previous"}}, "browser": {}, "login": {}})
+        before = pool.snapshot(self.reserve)
+        with self.assertRaises(WbAntibotError):
+            self.finish_with_browser_closed({"state": "antibot", "status": 498})
+        self.assertEqual(pool.snapshot(self.reserve), before)
+        self.assertEqual(pool.snapshot(), self.before)
+
+    def test_closed_browser_without_saved_identity_does_not_replace_login(self):
+        self.mode = "account_only"
+        self.page.goto("https://www.wildberries.ru/lk")
+        with patch.object(config, "WB_PROXIES", []), patch.object(pool, "probe") as verify, \
+                self.assertRaises(bot.WbLoginError) as raised:
+            bot._complete_wb_login(self.context, self.page, self.job, lambda _: self.context.close(),
+                                   timeout=2, poll_ms=25)
+        self.assertEqual(raised.exception.reason, "browser_closed")
+        verify.assert_not_called()
+        self.assertIsNone(pool.snapshot(self.reserve)["revision"])
+
     def test_unverified_direct_account_does_not_replace_login(self):
         from wb_health import WbAntibotError
         self.mode = "account_only"
